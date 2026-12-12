@@ -1,18 +1,50 @@
 # Budget web app
 
-A private page for the Weekly Budgets sheet. It lives in the same Apps Script project as the email import. Do not edit or replace those files.
+A private page for the Weekly Budgets sheet. It lives in the same Apps Script project as the email import.
 
-## Add the files
+## Replace these files
 
-1. Open the Weekly Budgets sheet. Choose **Extensions → Apps Script**.
-2. Leave every existing file as it is.
-3. Click **+** and add these five files. Use **Script** for the `.gs` files and **HTML** for the `.html` files. Name them exactly:
-   - `WebApp.gs`
-   - `WebAppLogic.gs`
-   - `WebApp.html`
-   - `WebAppStyles.html`
-   - `WebAppClient.html`
-4. Paste the matching file from this folder into each one. Save.
+Open the Weekly Budgets sheet. Choose **Extensions → Apps Script**. Paste over the file with the same name. Do not delete files that are not in this list. `savings.gs` is not here; leave it as it is.
+
+Bound script (the importer and the sheet menu). These are full files, ready to paste:
+
+- `bound-script/config.gs`
+- `bound-script/core.gs`
+- `bound-script/cardTracking.gs`
+- `bound-script/automation.gs`
+- `bound-script/interface.gs`
+- `bound-script/summary.gs`
+- `bound-script/investments.gs`
+- `bound-script/snapshots.gs`
+- `bound-script/Migrations.gs` — this one is new. Click **+**, choose **Script**, and name it `Migrations`.
+
+Web app (replace the five that are already in the project):
+
+- `WebApp.gs`
+- `WebAppLogic.gs`
+- `WebApp.html`
+- `WebAppStyles.html`
+- `WebAppClient.html`
+
+If the web app files are not there yet, add them with **+**. Use **Script** for `.gs` and **HTML** for `.html`. Name them exactly as above. Save.
+
+## Run once
+
+In the sheet, choose **Functions → Apply Ignore type to all weeks**.
+
+That refreshes the Type dropdown (Account Transfer, Financing, Ignore) on every existing log tab, and adds `<>Ignore` to the spend and checking formulas. It does not delete rows, and it does not change B11:B13. Running it again does nothing further. New weekly tabs pick up the dropdown from `LOG_TYPE_CHOICES` when they are created, so this menu item is what updates the tabs you already have.
+
+You do need to run it. Until you do, an Ignore row still counts in **Spent this week** (B15) and in the checking "Other" and Discover lines (B67 and B69).
+
+## Deploy
+
+Editing the script does not update the phone page until you publish a new version.
+
+1. **Deploy → Manage deployments**.
+2. Edit the existing web app deployment (pencil).
+3. **Version → New version**. Deploy.
+
+If there is no web app deployment yet: **Deploy → New deployment**, gear, **Web app**. Execute as **Me**. Who has access: **Only myself**. The URL ends in `/exec`. Keep that URL when you publish later versions.
 
 ## Manifest
 
@@ -28,13 +60,7 @@ A private page for the Weekly Budgets sheet. It lives in the same Apps Script pr
 
 That is "run as me" and "only me." Leave the Gmail, Drive, and Calendar services in the file. If your live manifest has extra services, keep them. The `appsscript.json` in this folder is the export this app was built from, with that block already set.
 
-## Deploy
-
-1. **Deploy → New deployment**. Click the gear and choose **Web app**.
-2. Execute as: **Me**.
-3. Who has access: **Only myself**.
-4. Click **Deploy** and approve the permissions. Gmail may be on that list because the importer is in the same project. This page only reads and writes the spreadsheet.
-5. Copy the URL. It ends in `/exec`.
+Gmail may be on the permission list because the importer is in the same project. This page only reads and writes the spreadsheet.
 
 ## On the iPhone
 
@@ -47,6 +73,7 @@ That is "run as me" and "only me." Leave the Gmail, Drive, and Calendar services
 - A move adds a log row in columns H–N, between rows 4 and 212, the same place the importer writes. Rows are never deleted. A full log refuses the save.
 - Income writes **C21** on both weeks of that pay period. The sheet keeps the full paycheck there (the label on the tab says C21, not C20). **Set paycheck** replaces the number. **Add other income** adds to it. The email import also adds every bank deposit into C21, so look at "On the sheet now" before you save.
 - Sort changes column K (Type). A savings goal is written in column N (For). Any other type clears For. A blank For means Unassigned.
+- **Ignore** removes the row from Unassigned and from every total: spending categories, savings goals, and the checking reconciliation (it is not in Other, not in Saved + transfers, and not added back as a Discover charge). Use it for a duplicate or a row that is not real money movement. If the money really left the bank, leave it in a category or Account Transfer so "Off by" can still see it. All purchases shows these rows as **Ignored**, and that chip filters to them.
 - Moving between goals writes two Savings Transfer rows, one minus and one plus, so Total saved does not change.
 - B11, B12, and B13 are never changed. Those cells are the envelope formulas.
 
@@ -59,7 +86,7 @@ $26.50 an hour, editable. Phone reimbursement ($11.54), LTO ($6.57), and GTL ($0
 Do not `clasp push` this folder by itself. That would replace the whole script and delete the importer.
 
 1. `clasp clone` the existing project into its own folder.
-2. Copy the five files above in next to the old ones.
+2. Copy the web app files and the `bound-script` files in next to the old ones, using the Apps Script file names (`Migrations.gs`, not a folder).
 3. Then `clasp push`.
 
 `.clasp.json.example` shows the shape. The script id is under Project Settings.
@@ -69,5 +96,5 @@ Do not `clasp push` this folder by itself. That would replace the whole script a
 - The paycheck cell is C21 on both tabs of the pair. C20 is empty.
 - The Weeks tab picks which tab a date belongs on.
 - Purchases include the old July tabs (`2 - July`, `3 - July`). Savings totals follow the names on the Weeks tab, same as the sheet's goal formulas, so those old names are not in the goal total.
-- Account transfers, savings, CD transfers, card payments, and financing are not spending. That matches the "Spent this week" formula.
-- Checking "Off by" is the same math as the money-flow block on the weekly tab (B61:B73).
+- Account transfers, savings, CD transfers, card payments, financing, and Ignore are not spending. That matches the "Spent this week" formula after the one-time update.
+- Checking "Off by" is the same math as the money-flow block on the weekly tab (B61:B73). Ignore is excluded from that math on purpose. Financing still sits in Other, and Account Transfer still sits in Saved + transfers, because those amounts really leave checking.

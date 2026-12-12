@@ -4,13 +4,14 @@ const vm = require("vm");
 const { execFileSync } = require("child_process");
 
 const ROOT = path.join(__dirname, "..");
-const XLSX_CANDIDATES = [
-  process.env.BUDGET_XLSX,
-  "/home/ubuntu/.cursor/projects/agent-repos-Code1/uploads/Weekly-Budgets-current_8672.xlsx"
-].filter(Boolean);
-
 function findXlsx() {
-  return XLSX_CANDIDATES.find((file) => fs.existsSync(file)) || "";
+  if (process.env.BUDGET_XLSX && fs.existsSync(process.env.BUDGET_XLSX)) return process.env.BUDGET_XLSX;
+  const uploadDir = "/home/ubuntu/.cursor/projects/agent-repos-Code1/uploads";
+  if (!fs.existsSync(uploadDir)) return "";
+  const found = fs.readdirSync(uploadDir)
+    .filter((name) => /weekly-budgets.*\.xlsx$/i.test(name))
+    .sort();
+  return found.length ? path.join(uploadDir, found[found.length - 1]) : "";
 }
 
 function loadFixture(xlsxPath) {
