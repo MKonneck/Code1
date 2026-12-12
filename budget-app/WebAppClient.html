@@ -1,0 +1,1784 @@
+<script>
+/* BEGIN SHARED LOGIC */
+/**
+ * Pure budget logic for the Weekly Budgets web app.
+ * No SpreadsheetApp calls. The same file is embedded in WebAppClient.html
+ * so the paycheck predictor can update instantly on the phone.
+ *
+ * Sheet layout this file follows (do not invent a second one):
+ * - Weekly log is H4:N212. H date, I merchant, J amount, K type, L notes,
+ *   M from (Bank/Discover), N for (savings goal). Blank N means Unassigned.
+ * - The full paycheck sits in C21 on BOTH tabs of a pair ("Nov 27 - 1" and
+ *   "Nov 27 - 2"). B11, B12, and B13 are envelope formulas. Never write them.
+ * - Rows are never deleted. A correction clears the For cell or overwrites
+ *   the type cell.
+ */
+
+var WEBAPP_LOG_FIRST_ROW = 4;
+var WEBAPP_LOG_LAST_ROW = 212;
+var WEBAPP_COL_DATE = 8;
+var WEBAPP_COL_MERCHANT = 9;
+var WEBAPP_COL_AMOUNT = 10;
+var WEBAPP_COL_TYPE = 11;
+var WEBAPP_COL_NOTES = 12;
+var WEBAPP_COL_FROM = 13;
+var WEBAPP_COL_FOR = 14;
+var WEBAPP_INCOME_ROW = 21;
+var WEBAPP_INCOME_COL = 3;
+
+var WEBAPP_SPEND_EXCLUDED = {
+  "CD Transfer": true,
+  "Savings Transfer": true,
+  "Credit Card Payment": true,
+  "Financing": true,
+  "Account Transfer": true
+};
+
+var WEBAPP_OTHER_FLOW_EXCLUDED = {
+  "Essentials": true,
+  "Living Life": true,
+  "Stuff I Want": true,
+  "Savings Transfer": true,
+  "CD Transfer": true,
+  "Credit Card Payment": true,
+  "Account Transfer": true
+};
+
+var WEBAPP_DISCOVER_EXCLUDED = {
+  "Savings Transfer": true,
+  "CD Transfer": true,
+  "Credit Card Payment": true,
+  "Account Transfer": true
+};
+
+// Stub-verified paycheck constants. Phone, LTO, and GTL are not editable.
+var WEBAPP_PAY_LTO = 6.57;
+var WEBAPP_PAY_PHONE = 11.54;
+var WEBAPP_PAY_GTL = 0.14;
+// [annual wage at least, base tax, rate]. Last matching row wins.
+var WEBAPP_PAY_BRACKETS = [
+  [0, 0, 0],
+  [7500, 0, 0.1],
+  [19900, 1240, 0.12],
+  [57900, 5800, 0.22],
+  [113200, 17966, 0.24],
+  [209275, 41024, 0.32],
+  [263725, 58448, 0.35],
+  [648100, 192979.25, 0.37]
+];
+
+function webappRound2(n) {
+  var x = Number(n);
+  if (!isFinite(x)) return 0;
+  return Math.round(x * 100) / 100;
+}
+
+function webappNum(value) {
+  if (typeof value === "number" && isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "") {
+    var n = Number(value.replace(/[$,]/g, ""));
+    if (isFinite(n)) return n;
+  }
+  return null;
+}
+
+function webappParseMoney(input) {
+  if (typeof input === "number") return input;
+  var s = String(input == null ? "" : input).replace(/[$,\s]/g, "");
+  if (!s) return NaN;
+  var n = Number(s);
+  return isFinite(n) ? n : NaN;
+}
+
+function webappIsHexId(value) {
+  return /^[0-9a-f]{8,}$/i.test(String(value || "").trim());
+}
+
+function webappDefaultPaySettings() {
+  return { hourlyRate: 26.5 };
+}
+
+function webappNormalizePaySettings(raw) {
+  var rate = webappNum(raw && raw.hourlyRate);
+  if (!(rate > 0) || rate > 500) rate = 26.5;
+  return { hourlyRate: rate };
+}
+
+/** Round half up to cents, with a tiny bias so 1.005 does not fall short. */
+function webappPayRound(x) {
+  return Math.floor(Number(x) * 100 + 0.5 + 1e-9) / 100;
+}
+
+function webappPayHours(src, shortName, longName) {
+  var raw = src[shortName] != null ? src[shortName] : src[longName];
+  var n = webappNum(raw);
+  return n == null ? 0 : Math.max(0, n);
+}
+
+function webappPayMoney(src, shortName, longName) {
+  var raw = src[shortName] != null ? src[shortName] : src[longName];
+  var n = webappNum(raw);
+  return n == null ? 0 : n;
+}
+
+/**
+ * Federal income tax on regular wages before the per-period divide.
+ * Annualize, subtract $8,600, then walk the bracket table. The last row
+ * whose floor is at or below the annual wage is the one that applies.
+ */
+function webappFitRaw(wages, periods) {
+  var annual = Math.max(0, wages * periods - 8600);
+  var tax = 0;
+  var i;
+  for (i = 0; i < WEBAPP_PAY_BRACKETS.length; i++) {
+    var row = WEBAPP_PAY_BRACKETS[i];
+    if (annual >= row[0]) tax = row[1] + row[2] * (annual - row[0]);
+  }
+  return tax / periods;
+}
+
+/**
+ * Paycheck from the stub-verified model.
+ * One week (mode "half") uses 52 federal periods and halves LTO, GTL, and
+ * the phone reimbursement. Hours are whatever was typed. Phone, LTO, and
+ * GTL amounts are fixed. Only the hourly rate comes from settings.
+ */
+function webappPredictPaycheck(input, settings) {
+  var cfg = webappNormalizePaySettings(settings);
+  var src = input && typeof input === "object" ? input : {};
+  var oneWeek = src.oneWeek === true || src.oneWeek === "true" || src.mode === "half";
+  var part = oneWeek ? 0.5 : 1;
+  var rate = cfg.hourlyRate;
+  var reg = webappPayHours(src, "reg", "regularHours");
+  var ot = webappPayHours(src, "ot", "overtimeHours");
+  var holHours = webappPayHours(src, "hol", "holidayHours");
+  var ptoHours = webappPayHours(src, "pto", "ptoHours");
+  var inc = webappPayMoney(src, "inc", "incentive");
+  var bonus = webappPayMoney(src, "bonus", "bonus");
+  var otRateInput = webappNum(src.otRate);
+  var phoneOn = !(src.phone === false || src.phone === "false" || src.phone === 0);
+
+  var lto = WEBAPP_PAY_LTO * part;
+  var gtl = WEBAPP_PAY_GTL * part;
+  var regPay = webappPayRound(reg * rate);
+  var otRate = otRateInput > 0
+    ? otRateInput
+    : 1.5 * rate + (ot > 0 && inc > 0 ? (0.5 * inc) / (40 + ot) : 0);
+  var otPay = webappPayRound(ot * otRate);
+  var shift = webappPayRound(regPay * 0.1);
+  var shiftOt = webappPayRound(ot * rate * 0.15);
+  var holiday = webappPayRound(holHours * rate);
+  var pto = webappPayRound(ptoHours * rate);
+  var phone = phoneOn ? webappPayRound(WEBAPP_PAY_PHONE * part) : 0;
+  var gross = webappPayRound(regPay + otPay + shift + shiftOt + holiday + pto + lto + phone + inc + bonus);
+  var k401 = Math.floor((gross - phone) * 6 + 1e-9) / 100;
+  var match = webappPayRound((gross - phone) * 0.04);
+  var ss = webappPayRound((gross + gtl) * 0.062);
+  var med = webappPayRound((gross + gtl) * 0.0145);
+  var fedTaxable = webappPayRound(gross - k401 + gtl);
+  var sup = (inc + bonus) * 0.94;
+  var regW = fedTaxable - sup;
+  var periods = oneWeek ? 52 : 26;
+  var fit = webappPayRound(webappFitRaw(regW, periods) + sup * 0.22);
+  var mi = webappPayRound(webappPayRound(regW * 0.0425) + webappPayRound(sup * 0.0425));
+  var net = webappPayRound(gross - fit - ss - med - mi - lto - k401);
+
+  return {
+    mode: oneWeek ? "half" : "whole",
+    oneWeek: oneWeek,
+    periods: periods,
+    hourlyRate: rate,
+    phoneOn: phoneOn,
+    otRate: otRate,
+    hours: { regular: reg, overtime: ot, holiday: holHours, pto: ptoHours },
+    gross: gross,
+    federal: fit,
+    fit: fit,
+    socialSecurity: ss,
+    ss: ss,
+    medicare: med,
+    med: med,
+    michigan: mi,
+    mi: mi,
+    k401: k401,
+    match: match,
+    taxes: webappPayRound(fit + ss + med + mi),
+    net: net,
+    earnings: {
+      regular: regPay,
+      overtime: otPay,
+      shift: shift,
+      shiftOt: shiftOt,
+      holiday: holiday,
+      pto: pto,
+      incentive: inc,
+      bonus: bonus,
+      lto: lto,
+      phone: phone
+    },
+    deductions: {
+      federal: fit,
+      socialSecurity: ss,
+      medicare: med,
+      michigan: mi,
+      lto: lto,
+      k401: k401
+    }
+  };
+}
+
+/**
+ * Logged Subscriptions!B25 when the sheet has already calculated it.
+ * If B25 is still a formula (local fixture), add the same blocks the sheet
+ * adds: B2:B7, B11:B16, and B20:B21. B20 is `=SUM(130*4)` for rent.
+ */
+function webappSubscriptionsMonthly(bValues, b20Formula) {
+  var values = bValues || {};
+  var b25 = values[25];
+  if (typeof b25 === "number" && isFinite(b25)) return webappRound2(b25);
+  function sum(fromRow, toRow) {
+    var total = 0;
+    var row;
+    for (row = fromRow; row <= toRow; row++) {
+      var n = webappNum(values[row]);
+      if (n != null) total += n;
+    }
+    return total;
+  }
+  var rent = webappNum(values[20]);
+  if (rent == null) {
+    rent = /130\s*\*\s*4/.test(String(b20Formula || values[20] || "")) ? 520 : 0;
+  }
+  var uscca = webappNum(values[21]) || 0;
+  return webappRound2(sum(2, 7) + sum(11, 16) + rent + uscca);
+}
+
+function webappPairNames(sheetName) {
+  var name = String(sheetName || "").trim();
+  var match = name.match(/^(.*)\s-\s([12])$/);
+  if (!match) return [name];
+  return [match[1] + " - 1", match[1] + " - 2"];
+}
+
+function webappFindWeek(weeks, isoDate) {
+  var iso = String(isoDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  var i;
+  for (i = 0; i < weeks.length; i++) {
+    var w = weeks[i];
+    if (w.start && w.end && iso >= w.start && iso <= w.end) return w;
+  }
+  return null;
+}
+
+function webappA1(row, col) {
+  var n = col;
+  var letters = "";
+  while (n > 0) {
+    var rem = (n - 1) % 26;
+    letters = String.fromCharCode(65 + rem) + letters;
+    n = Math.floor((n - 1) / 26);
+  }
+  return letters + row;
+}
+
+function webappCell(tab, a1) {
+  if (!tab || !tab.cells) return null;
+  var value = tab.cells[a1];
+  return value == null || value === "" ? null : value;
+}
+
+function webappCellNumber(tab, a1) {
+  var value = webappCell(tab, a1);
+  if (typeof value === "string" && value.charAt(0) === "=") return null;
+  return webappNum(value);
+}
+
+function webappLogsFromTab(tab, sheetName) {
+  var logs = [];
+  if (!tab || !tab.cells) return logs;
+  var row;
+  for (row = WEBAPP_LOG_FIRST_ROW; row <= WEBAPP_LOG_LAST_ROW; row++) {
+    var dateRaw = webappCell(tab, webappA1(row, WEBAPP_COL_DATE));
+    var merchant = webappCell(tab, webappA1(row, WEBAPP_COL_MERCHANT));
+    var amount = webappCellNumber(tab, webappA1(row, WEBAPP_COL_AMOUNT));
+    var type = webappCell(tab, webappA1(row, WEBAPP_COL_TYPE));
+    var notes = webappCell(tab, webappA1(row, WEBAPP_COL_NOTES));
+    var from = webappCell(tab, webappA1(row, WEBAPP_COL_FROM));
+    var goal = webappCell(tab, webappA1(row, WEBAPP_COL_FOR));
+    var date = webappIsoDate(dateRaw);
+    var merchantText = merchant == null ? "" : String(merchant).trim();
+    var typeText = type == null ? "" : String(type).trim();
+    if (!date && !merchantText && amount == null) continue;
+    logs.push({
+      sheet: sheetName || "",
+      row: row,
+      date: date,
+      merchant: merchantText,
+      amount: amount == null ? 0 : amount,
+      type: typeText,
+      notes: notes == null ? "" : String(notes).trim(),
+      from: from == null ? "" : String(from).trim(),
+      goal: goal == null ? "" : String(goal).trim()
+    });
+  }
+  return logs;
+}
+
+function webappIsoDate(value) {
+  if (value == null || value === "") return "";
+  if (Object.prototype.toString.call(value) === "[object Date]" && !isNaN(value.getTime())) {
+    var y = value.getFullYear();
+    var m = value.getMonth() + 1;
+    var d = value.getDate();
+    return y + "-" + (m < 10 ? "0" : "") + m + "-" + (d < 10 ? "0" : "") + d;
+  }
+  var text = String(value).trim();
+  var iso = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return iso[1] + "-" + iso[2] + "-" + iso[3];
+  return "";
+}
+
+function webappSumType(logs, typeName) {
+  var total = 0;
+  logs.forEach(function (row) {
+    if (row.type === typeName) total += row.amount;
+  });
+  return webappRound2(total);
+}
+
+function webappIsSpend(row) {
+  return row.amount > 0 && !WEBAPP_SPEND_EXCLUDED[row.type];
+}
+
+function webappSpendTotal(logs) {
+  var total = 0;
+  logs.forEach(function (row) {
+    if (webappIsSpend(row)) total += row.amount;
+  });
+  return webappRound2(total);
+}
+
+function webappSpendBuckets(logs) {
+  var buckets = {
+    "Living Life": 0,
+    "Stuff I Want": 0,
+    "Essentials": 0,
+    "Uncategorized": 0,
+    "Other": 0
+  };
+  logs.forEach(function (row) {
+    if (!webappIsSpend(row)) return;
+    if (buckets.hasOwnProperty(row.type)) buckets[row.type] += row.amount;
+    else if (!row.type) buckets.Uncategorized += row.amount;
+    else buckets.Other += row.amount;
+  });
+  Object.keys(buckets).forEach(function (key) {
+    buckets[key] = webappRound2(buckets[key]);
+  });
+  return buckets;
+}
+
+function webappTabLogs(model, sheetName) {
+  if (!sheetName || !model.tabs || !model.tabs[sheetName]) return [];
+  return webappLogsFromTab(model.tabs[sheetName], sheetName);
+}
+
+function webappEssentialsSpentThrough(model, week) {
+  var cutoff = week.start;
+  var month = Number(cutoff.slice(5, 7));
+  var spent = 0;
+  model.weeks.forEach(function (w, index) {
+    // Savings-style formulas on the weekly tab start at Weeks!C4, skipping
+    // the first two data rows. Essentials left uses that same window.
+    if (index < 2) return;
+    if (Number(w.start.slice(5, 7)) !== month) return;
+    if (w.start > cutoff) return;
+    spent += webappSumType(webappTabLogs(model, w.name), "Essentials");
+  });
+  return webappRound2(spent);
+}
+
+function webappEnvelopes(model, sheetName) {
+  var tab = model.tabs[sheetName];
+  var logs = webappLogsFromTab(tab, sheetName);
+  var monthly = webappNum(model.subscriptionsMonthly) || 0;
+  var estimatedWeek = webappCellNumber(tab, "B21") || 0;
+  var leftAfter = estimatedWeek - monthly / 4;
+  var computed = {
+    livingLife: webappRound2(leftAfter * 0.3 - webappSumType(logs, "Living Life")),
+    stuff: webappRound2(leftAfter * 0.3 - webappSumType(logs, "Stuff I Want")),
+    essentialsBudget: webappRound2(monthly),
+    essentials: webappRound2(monthly - webappEssentialsSpentThrough(model, webappWeekByName(model, sheetName) || { start: "0000-00-00" })),
+    spent: webappSpendTotal(logs)
+  };
+  computed.leftForWeek = webappRound2(computed.livingLife + computed.stuff);
+  return {
+    livingLife: webappPreferNumber(webappCellNumber(tab, "B11"), computed.livingLife),
+    stuff: webappPreferNumber(webappCellNumber(tab, "B12"), computed.stuff),
+    essentials: webappPreferNumber(webappCellNumber(tab, "B13"), computed.essentials),
+    leftForWeek: webappPreferNumber(webappCellNumber(tab, "B14"), computed.leftForWeek),
+    spent: webappPreferNumber(webappCellNumber(tab, "B15"), computed.spent),
+    essentialsBudget: computed.essentialsBudget,
+    livingLifeBudget: webappRound2(leftAfter * 0.3),
+    stuffBudget: webappRound2(leftAfter * 0.3),
+    savingsBudget: webappRound2(leftAfter * 0.4)
+  };
+}
+
+function webappPreferNumber(sheetValue, fallback) {
+  return sheetValue == null ? fallback : webappRound2(sheetValue);
+}
+
+function webappWeekByName(model, name) {
+  var i;
+  for (i = 0; i < model.weeks.length; i++) {
+    if (model.weeks[i].name === name) return model.weeks[i];
+  }
+  return null;
+}
+
+function webappWeekIndex(model, name) {
+  var i;
+  for (i = 0; i < model.weeks.length; i++) {
+    if (model.weeks[i].name === name) return i;
+  }
+  return -1;
+}
+
+function webappOtherPositive(logs) {
+  var total = 0;
+  logs.forEach(function (row) {
+    if (row.amount > 0 && !WEBAPP_OTHER_FLOW_EXCLUDED[row.type]) total += row.amount;
+  });
+  return total;
+}
+
+function webappDiscoverNotYetChecking(logs) {
+  var total = 0;
+  logs.forEach(function (row) {
+    if (row.from === "Discover" && !WEBAPP_DISCOVER_EXCLUDED[row.type]) total += row.amount;
+  });
+  return total;
+}
+
+function webappMoneyFlow(model, sheetName) {
+  var tab = model.tabs[sheetName];
+  var index = webappWeekIndex(model, sheetName);
+  var prevName = index >= 1 ? model.weeks[index - 1].name : "";
+  var startName = index >= 2 ? model.weeks[index - 2].name : "";
+  var nextName = index >= 0 && index + 1 < model.weeks.length ? model.weeks[index + 1].name : "";
+  var here = webappTabLogs(model, sheetName);
+  var prev = webappTabLogs(model, prevName);
+  var b64 = webappSumType(here, "Essentials") + webappSumType(prev, "Essentials");
+  var b65 = webappSumType(here, "Living Life") + webappSumType(prev, "Living Life");
+  var b66 = webappSumType(here, "Stuff I Want") + webappSumType(prev, "Stuff I Want");
+  var b67 = webappOtherPositive(here) + webappOtherPositive(prev);
+  var b68 = webappSumType(here, "Savings Transfer") + webappSumType(here, "CD Transfer") + webappSumType(here, "Account Transfer")
+    + webappSumType(prev, "Savings Transfer") + webappSumType(prev, "CD Transfer") + webappSumType(prev, "Account Transfer");
+  var b69 = webappDiscoverNotYetChecking(here) + webappDiscoverNotYetChecking(prev);
+  var b70 = webappSumType(here, "Credit Card Payment") + webappSumType(prev, "Credit Card Payment");
+  var startTab = model.tabs[startName];
+  var nextTab = model.tabs[nextName];
+  var b61 = startTab ? webappCellNumber(startTab, "B4") : null;
+  var b62 = webappCellNumber(tab, "B62");
+  var b63 = nextTab ? (webappCellNumber(nextTab, "C21") || 0) : 0;
+  var expected = null;
+  if (b61 != null || b62 != null) {
+    var start = b62 != null ? b62 : b61;
+    expected = webappRound2(start + b63 - (b64 + b65 + b66 + b67 + b68) + b69 - b70);
+  }
+  var actual = webappCellNumber(tab, "B4");
+  var difference = expected == null || actual == null ? null : webappRound2(actual - expected);
+  return {
+    startChecking: webappPreferNumber(webappCellNumber(tab, "B61"), b61),
+    paycheckIn: webappPreferNumber(webappCellNumber(tab, "B63"), webappRound2(b63)),
+    essentials: webappPreferNumber(webappCellNumber(tab, "B64"), webappRound2(b64)),
+    livingLife: webappPreferNumber(webappCellNumber(tab, "B65"), webappRound2(b65)),
+    stuff: webappPreferNumber(webappCellNumber(tab, "B66"), webappRound2(b66)),
+    other: webappPreferNumber(webappCellNumber(tab, "B67"), webappRound2(b67)),
+    savedAndTransfers: webappPreferNumber(webappCellNumber(tab, "B68"), webappRound2(b68)),
+    discoverCharges: webappPreferNumber(webappCellNumber(tab, "B69"), webappRound2(b69)),
+    cardPayments: webappPreferNumber(webappCellNumber(tab, "B70"), webappRound2(b70)),
+    expected: webappPreferNumber(webappCellNumber(tab, "B71"), expected),
+    actual: webappPreferNumber(webappCellNumber(tab, "B72"), actual),
+    difference: webappPreferNumber(webappCellNumber(tab, "B73"), difference),
+    sources: { previous: prevName, startBalanceFrom: startName, paycheckFrom: nextName }
+  };
+}
+
+function webappGoalNames(model) {
+  return (model.goals || []).map(function (g) { return g.name; }).filter(Boolean);
+}
+
+function webappSavedForGoal(model, goalName) {
+  var total = 0;
+  (model.weeks || []).forEach(function (week) {
+    webappTabLogs(model, week.name).forEach(function (row) {
+      if (row.type === "Savings Transfer" && row.goal === goalName) total += row.amount;
+    });
+  });
+  // Also count log tabs that are on the Weeks list only. Tabs that are not
+  // in Weeks (the old July names) are outside the sheet's own goal formulas.
+  return webappRound2(total);
+}
+
+function webappAllSavingsTransfers(model) {
+  var total = 0;
+  (model.weeks || []).forEach(function (week) {
+    total += webappSumType(webappTabLogs(model, week.name), "Savings Transfer");
+  });
+  return webappRound2(total);
+}
+
+function webappGoalRollup(model) {
+  var items = (model.goals || []).map(function (goal) {
+    var saved = goal.saved == null ? webappSavedForGoal(model, goal.name) : webappRound2(goal.saved);
+    var target = webappNum(goal.target);
+    var remaining = target == null ? null : webappRound2(Math.max(0, target - saved));
+    var pct = target ? saved / target : null;
+    return {
+      name: goal.name,
+      saved: saved,
+      target: target,
+      remaining: remaining,
+      pct: pct == null ? null : webappRound2(pct * 100) / 100
+    };
+  });
+  var earmarked = 0;
+  items.forEach(function (item) { earmarked += item.saved; });
+  earmarked = webappRound2(earmarked);
+  var total = model.goalSummary && model.goalSummary.total != null
+    ? webappRound2(model.goalSummary.total)
+    : webappAllSavingsTransfers(model);
+  var unassigned = model.goalSummary && model.goalSummary.unassigned != null
+    ? webappRound2(model.goalSummary.unassigned)
+    : webappRound2(Math.max(0, total - earmarked));
+  return { total: total, unassigned: unassigned, earmarked: earmarked, items: items };
+}
+
+function webappShortLabel(name) {
+  return String(name || "").replace(" - ", "-");
+}
+
+function webappTrend(model, currentName) {
+  var index = webappWeekIndex(model, currentName);
+  if (index < 0) return [];
+  var start = Math.max(0, index - 7);
+  var points = [];
+  var i;
+  for (i = start; i <= index; i++) {
+    var week = model.weeks[i];
+    if (!model.tabs[week.name]) continue;
+    var logs = webappTabLogs(model, week.name);
+    var buckets = webappSpendBuckets(logs);
+    points.push({
+      name: week.name,
+      label: webappShortLabel(week.name),
+      spent: webappSpendTotal(logs),
+      livingLife: buckets["Living Life"],
+      stuff: buckets["Stuff I Want"],
+      essentials: buckets.Essentials
+    });
+  }
+  return points;
+}
+
+function webappNoteForClient(notes) {
+  var text = String(notes || "").trim();
+  if (!text || webappIsHexId(text)) return "";
+  return text;
+}
+
+function webappUncategorized(model) {
+  var items = [];
+  Object.keys(model.tabs || {}).forEach(function (name) {
+    webappLogsFromTab(model.tabs[name], name).forEach(function (row) {
+      if (row.type && row.type !== "Uncategorized") return;
+      items.push({
+        sheet: name,
+        row: row.row,
+        date: row.date,
+        merchant: row.merchant || "Purchase",
+        amount: row.amount,
+        from: row.from
+      });
+    });
+  });
+  items.sort(function (a, b) {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    return b.row - a.row;
+  });
+  return items;
+}
+
+function webappPurchases(model) {
+  var items = [];
+  Object.keys(model.tabs || {}).forEach(function (name) {
+    webappLogsFromTab(model.tabs[name], name).forEach(function (row) {
+      if (!row.type || row.type === "Uncategorized") return;
+      items.push({
+        sheet: name,
+        row: row.row,
+        date: row.date,
+        merchant: row.merchant || "Purchase",
+        amount: row.amount,
+        type: row.type,
+        goal: row.goal,
+        note: webappNoteForClient(row.notes)
+      });
+    });
+  });
+  items.sort(function (a, b) {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    if (a.sheet !== b.sheet) return a.sheet < b.sheet ? 1 : -1;
+    return b.row - a.row;
+  });
+  return items;
+}
+
+function webappCombineBuckets(a, b) {
+  var out = {};
+  ["Living Life", "Stuff I Want", "Essentials", "Uncategorized", "Other"].forEach(function (key) {
+    out[key] = webappRound2((a[key] || 0) + (b[key] || 0));
+  });
+  return out;
+}
+
+function webappBuildHome(model, todayIso) {
+  var today = String(todayIso || "").slice(0, 10);
+  var week = webappFindWeek(model.weeks || [], today);
+  if (!week) {
+    var existing = (model.weeks || []).filter(function (w) { return model.tabs && model.tabs[w.name]; });
+    week = existing.length ? existing[existing.length - 1] : null;
+  }
+  if (!week || !model.tabs[week.name]) {
+    return {
+      today: today,
+      ready: false,
+      message: "No weekly tab covers this date yet.",
+      sortCount: webappUncategorized(model).length,
+      settingsEcho: true
+    };
+  }
+  var pair = webappPairNames(week.name);
+  var weekLogs = webappTabLogs(model, week.name);
+  var pairLogs = [];
+  pair.forEach(function (name) {
+    pairLogs = pairLogs.concat(webappTabLogs(model, name));
+  });
+  var envelopes = webappEnvelopes(model, week.name);
+  var paycheck = webappCellNumber(model.tabs[week.name], "C21");
+  var tab = model.tabs[week.name];
+  var flow = webappMoneyFlow(model, week.name);
+  var goals = webappGoalRollup(model);
+  return {
+    today: today,
+    ready: true,
+    current: {
+      name: week.name,
+      start: week.start,
+      end: week.end,
+      weekNum: / - 2$/.test(week.name) ? 2 : 1,
+      pairLabel: week.name.replace(/\s-\s[12]$/, ""),
+      pair: pair
+    },
+    envelopes: envelopes,
+    weekBuckets: webappSpendBuckets(weekLogs),
+    period: {
+      spent: webappSpendTotal(pairLogs),
+      buckets: pair.length === 2
+        ? webappCombineBuckets(webappSpendBuckets(webappTabLogs(model, pair[0])), webappSpendBuckets(webappTabLogs(model, pair[1])))
+        : webappSpendBuckets(pairLogs),
+      paycheck: paycheck,
+      paycheckHalf: paycheck == null ? null : webappRound2(paycheck / 2)
+    },
+    trend: webappTrend(model, week.name),
+    goals: goals,
+    goalNames: webappGoalNames(model),
+    balances: {
+      checking: webappCellNumber(tab, "B4"),
+      savings: webappCellNumber(tab, "B5"),
+      discover: webappCellNumber(tab, "B6"),
+      apple: webappCellNumber(tab, "B7"),
+      cds: webappCellNumber(tab, "B8")
+    },
+    flow: flow,
+    paycheckCell: {
+      sheet: week.name,
+      pair: pair.map(function (name) {
+        var pairTab = model.tabs[name];
+        return { sheet: name, amount: pairTab ? webappCellNumber(pairTab, "C21") : null, exists: !!pairTab };
+      })
+    },
+    sort: webappUncategorized(model),
+    purchases: webappPurchases(model),
+    weeks: (model.weeks || []).map(function (w) {
+      return { name: w.name, start: w.start, end: w.end, hasTab: !!(model.tabs && model.tabs[w.name]) };
+    })
+  };
+}
+
+function webappRowDateEmpty(tab, row) {
+  var date = webappCell(tab, webappA1(row, WEBAPP_COL_DATE));
+  return date == null || String(date).trim() === "";
+}
+
+function webappNextLogRow(tab) {
+  var row;
+  for (row = WEBAPP_LOG_FIRST_ROW; row <= WEBAPP_LOG_LAST_ROW; row++) {
+    if (webappRowDateEmpty(tab, row)) return row;
+  }
+  return null;
+}
+
+/** First run of `count` empty date cells, so a two-row goal move cannot overwrite a gap. */
+function webappNextLogRows(tab, count) {
+  var need = count || 1;
+  var row;
+  for (row = WEBAPP_LOG_FIRST_ROW; row <= WEBAPP_LOG_LAST_ROW - need + 1; row++) {
+    var offset;
+    var open = true;
+    for (offset = 0; offset < need; offset++) {
+      if (!webappRowDateEmpty(tab, row + offset)) open = false;
+    }
+    if (open) return row;
+  }
+  return null;
+}
+
+function webappAssertPlanSafe(plan) {
+  if (!plan || typeof plan !== "object") throw new Error("Nothing to save.");
+  if (plan.deletes || plan["delete"]) throw new Error("Refusing to delete rows.");
+  (plan.clears || []).forEach(function (clear) {
+    if (clear.col !== WEBAPP_COL_FOR) throw new Error("Refusing to clear that cell.");
+    if (clear.row < WEBAPP_LOG_FIRST_ROW || clear.row > WEBAPP_LOG_LAST_ROW) {
+      throw new Error("Refusing to clear outside the log.");
+    }
+  });
+  (plan.sets || []).forEach(function (set) {
+    var income = set.row === WEBAPP_INCOME_ROW && set.col === WEBAPP_INCOME_COL;
+    var inLog = set.row >= WEBAPP_LOG_FIRST_ROW && set.row <= WEBAPP_LOG_LAST_ROW
+      && set.col >= WEBAPP_COL_DATE && set.col <= WEBAPP_COL_FOR;
+    if (!income && !inLog) throw new Error("Refusing to write outside the log and C21.");
+    if (set.col === 2 && set.row >= 11 && set.row <= 13) {
+      throw new Error("Refusing to change B11:B13.");
+    }
+  });
+  return plan;
+}
+
+function webappRequireAmount(input) {
+  var amount = webappParseMoney(input);
+  if (!isFinite(amount) || amount <= 0) throw new Error("Enter an amount.");
+  if (amount > 1000000) throw new Error("Check that amount.");
+  return webappRound2(amount);
+}
+
+function webappRequireDate(model, isoDate) {
+  var week = webappFindWeek(model.weeks || [], isoDate);
+  if (!week) throw new Error("That date is not on the Weeks tab.");
+  if (!model.tabs[week.name]) throw new Error("No tab for " + week.name + " yet.");
+  return week;
+}
+
+function webappKnownGoal(model, name) {
+  var found = false;
+  webappGoalNames(model).forEach(function (goal) {
+    if (goal === name) found = true;
+  });
+  return found;
+}
+
+function webappLogSets(sheet, row, entry) {
+  return [
+    { sheet: sheet, row: row, col: WEBAPP_COL_DATE, value: { date: entry.date } },
+    { sheet: sheet, row: row, col: WEBAPP_COL_MERCHANT, value: entry.merchant },
+    { sheet: sheet, row: row, col: WEBAPP_COL_AMOUNT, value: entry.amount },
+    { sheet: sheet, row: row, col: WEBAPP_COL_TYPE, value: entry.type },
+    { sheet: sheet, row: row, col: WEBAPP_COL_NOTES, value: entry.notes || "" },
+    { sheet: sheet, row: row, col: WEBAPP_COL_FROM, value: entry.from || "Bank" },
+    { sheet: sheet, row: row, col: WEBAPP_COL_FOR, value: entry.goal || "" }
+  ];
+}
+
+function webappPlanMove(model, request) {
+  var req = request || {};
+  var kind = String(req.kind || "");
+  var week = webappRequireDate(model, req.date);
+  var amount = webappRequireAmount(req.amount);
+  var note = String(req.note || "").trim().slice(0, 80);
+  var tab = model.tabs[week.name];
+  var entries = [];
+
+  if (kind === "account") {
+    var from = String(req.fromAccount || "").trim();
+    var to = String(req.toAccount || "").trim();
+    if (!from || !to) throw new Error("Pick both accounts.");
+    if (from === to) throw new Error("Pick two different accounts.");
+    entries.push({
+      date: req.date,
+      merchant: (from + " → " + to).slice(0, 80),
+      amount: amount,
+      type: "Account Transfer",
+      notes: note,
+      from: from === "Discover" ? "Discover" : "Bank",
+      goal: ""
+    });
+  } else if (kind === "savings") {
+    var goal = String(req.goal || "");
+    if (goal && goal !== "Unassigned" && !webappKnownGoal(model, goal)) {
+      throw new Error("That goal is not on the Savings Goals tab.");
+    }
+    var label = !goal || goal === "Unassigned" ? "Unassigned" : goal;
+    entries.push({
+      date: req.date,
+      merchant: ("Savings · " + label).slice(0, 80),
+      amount: amount,
+      type: "Savings Transfer",
+      notes: note,
+      from: "Bank",
+      goal: label === "Unassigned" ? "" : label
+    });
+  } else if (kind === "between") {
+    var source = String(req.fromGoal || "");
+    var dest = String(req.toGoal || "");
+    if (!source || !dest) throw new Error("Pick both goals.");
+    if (source === dest) throw new Error("Pick two different goals.");
+    [source, dest].forEach(function (name) {
+      if (name !== "Unassigned" && !webappKnownGoal(model, name)) {
+        throw new Error("That goal is not on the Savings Goals tab.");
+      }
+    });
+    var arrow = source + " → " + dest;
+    entries.push({
+      date: req.date,
+      merchant: arrow.slice(0, 80),
+      amount: -amount,
+      type: "Savings Transfer",
+      notes: note,
+      from: "Bank",
+      goal: source === "Unassigned" ? "" : source
+    });
+    entries.push({
+      date: req.date,
+      merchant: arrow.slice(0, 80),
+      amount: amount,
+      type: "Savings Transfer",
+      notes: note,
+      from: "Bank",
+      goal: dest === "Unassigned" ? "" : dest
+    });
+  } else if (kind === "cd") {
+    entries.push({
+      date: req.date,
+      merchant: "CD",
+      amount: amount,
+      type: "CD Transfer",
+      notes: note,
+      from: "Bank",
+      goal: ""
+    });
+  } else {
+    throw new Error("Pick what kind of move this is.");
+  }
+
+  var row = webappNextLogRows(tab, entries.length);
+  if (row == null) {
+    throw new Error("The log on " + week.name + " is full.");
+  }
+  var sets = [];
+  entries.forEach(function (entry, offset) {
+    sets = sets.concat(webappLogSets(week.name, row + offset, entry));
+  });
+  return webappAssertPlanSafe({
+    sets: sets,
+    clears: [],
+    message: "Saved on " + week.name
+  });
+}
+
+function webappPlanIncome(model, request) {
+  var req = request || {};
+  var week = webappRequireDate(model, req.date);
+  var amount = webappRequireAmount(req.amount);
+  var mode = req.mode === "add" ? "add" : "set";
+  var names = webappPairNames(week.name).filter(function (name) { return !!model.tabs[name]; });
+  if (!names.length) throw new Error("No tab for that pay period yet.");
+  var sets = names.map(function (name) {
+    var current = webappCellNumber(model.tabs[name], "C21") || 0;
+    var value = mode === "add" ? webappRound2(current + amount) : amount;
+    return { sheet: name, row: WEBAPP_INCOME_ROW, col: WEBAPP_INCOME_COL, value: value };
+  });
+  var verb = mode === "add" ? "Added to" : "Set";
+  return webappAssertPlanSafe({
+    sets: sets,
+    clears: [],
+    message: verb + " C21 on " + names.join(" and ")
+  });
+}
+
+function webappPlanAssign(model, request) {
+  var req = request || {};
+  var sheet = String(req.sheet || "");
+  var row = Number(req.row);
+  var type = String(req.type || "").trim();
+  var tab = model.tabs[sheet];
+  if (!tab) throw new Error("That tab is missing.");
+  if (!row || row < WEBAPP_LOG_FIRST_ROW || row > WEBAPP_LOG_LAST_ROW) throw new Error("That row is outside the log.");
+  var existing = null;
+  webappLogsFromTab(tab, sheet).forEach(function (line) {
+    if (line.row === row) existing = line;
+  });
+  if (!existing) throw new Error("That row is empty.");
+  var allowed = {
+    "Living Life": true,
+    "Stuff I Want": true,
+    Essentials: true,
+    "CD Transfer": true,
+    "Savings Transfer": true,
+    "Account Transfer": true,
+    Financing: true,
+    "Credit Card Payment": true,
+    Uncategorized: true
+  };
+  if (!allowed[type]) throw new Error("Pick a type.");
+  var sets = [{ sheet: sheet, row: row, col: WEBAPP_COL_TYPE, value: type }];
+  var clears = [];
+  if (type === "Savings Transfer") {
+    var goal = String(req.goal || "");
+    if (goal && goal !== "Unassigned") {
+      if (!webappKnownGoal(model, goal)) throw new Error("That goal is not on the Savings Goals tab.");
+      sets.push({ sheet: sheet, row: row, col: WEBAPP_COL_FOR, value: goal });
+    } else {
+      clears.push({ sheet: sheet, row: row, col: WEBAPP_COL_FOR });
+    }
+  } else {
+    clears.push({ sheet: sheet, row: row, col: WEBAPP_COL_FOR });
+  }
+  return webappAssertPlanSafe({
+    sets: sets,
+    clears: clears,
+    message: "Saved as " + type
+  });
+}
+
+function webappCloneModel(model) {
+  return JSON.parse(JSON.stringify(model));
+}
+
+function webappApplyPlanToModel(model, plan) {
+  webappAssertPlanSafe(plan);
+  (plan.clears || []).forEach(function (clear) {
+    var tab = model.tabs[clear.sheet];
+    if (!tab) return;
+    delete tab.cells[webappA1(clear.row, clear.col)];
+  });
+  (plan.sets || []).forEach(function (set) {
+    var tab = model.tabs[set.sheet];
+    if (!tab) throw new Error("Missing tab " + set.sheet);
+    var value = set.value;
+    if (value && typeof value === "object" && value.date) value = value.date;
+    tab.cells[webappA1(set.row, set.col)] = value;
+  });
+  return model;
+}
+/* END SHARED LOGIC */
+
+(function () {
+  var SCREENS = ["home", "move", "income", "predict", "sort", "all"];
+  var state = {
+    screen: "home",
+    home: null,
+    error: "",
+    toast: null,
+    busy: false,
+    moveKind: "savings",
+    chartMode: "week",
+    filter: "spend",
+    query: "",
+    predict: { mode: "whole", regular: 80, overtime: 8, holiday: 0, pto: 0, incentive: 0, bonus: 0, otRate: "", phone: true, hourlyRate: "" },
+    incomePrefill: null,
+    undo: null,
+    charts: []
+  };
+  var toastTimer = null;
+
+  var ICONS = {
+    home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10.5 12 4l8 6.5V20a1 1 0 0 1-1 1h-5v-6H10v6H5a1 1 0 0 1-1-1v-9.5z"/></svg>',
+    move: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 7h11M15 4l3 3-3 3M17 17H6M9 14l-3 3 3 3"/></svg>',
+    income: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+    predict: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>',
+    sort: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h16M7 12h10M10 17h4"/></svg>',
+    all: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>'
+  };
+
+  function esc(value) {
+    return String(value == null ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function money(n) {
+    if (n == null || !isFinite(Number(n))) return "—";
+    var v = Math.round(Number(n) * 100) / 100;
+    var text = Math.abs(v).toLocaleString("en-US", { style: "currency", currency: "USD" });
+    return v < 0 ? "−" + text : text;
+  }
+
+  function pretty(iso) {
+    if (!iso) return "";
+    var d = new Date(iso + "T12:00:00");
+    return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  }
+
+  function numClass(n) {
+    return Number(n) < 0 ? "num neg" : "num";
+  }
+
+  function api(name, arg) {
+    if (window.WEBAPP_PREVIEW) {
+      return fetch("/api", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, arg: arg })
+      }).then(function (res) { return res.json(); }).then(function (body) {
+        if (body.error) throw new Error(body.error);
+        return body.result;
+      });
+    }
+    if (!window.google || !google.script || !google.script.run) {
+      return Promise.reject(new Error("Open the deployed web app from your Google account."));
+    }
+    return new Promise(function (resolve, reject) {
+      var runner = google.script.run.withSuccessHandler(resolve).withFailureHandler(function (err) {
+        reject(new Error(err && err.message ? err.message : "Something went wrong."));
+      });
+      if (arg === undefined) runner[name]();
+      else runner[name](arg);
+    });
+  }
+
+  function boot() {
+    var hash = (location.hash || "").replace("#", "");
+    if (SCREENS.indexOf(hash) >= 0) state.screen = hash;
+    renderShell();
+    document.getElementById("screen").innerHTML = '<div class="card"><div class="label">Loading your week</div></div>';
+    api("webappGetHome").then(function (home) {
+      state.home = home;
+      state.error = "";
+      render();
+    }).catch(function (err) {
+      state.error = err.message;
+      render();
+    });
+  }
+
+  function renderShell() {
+    var nav = SCREENS.map(function (id) {
+      var label = { home: "Home", move: "Move", income: "Pay", predict: "Net", sort: "Sort", all: "All" }[id];
+      return '<button type="button" data-screen="' + id + '" id="nav-' + id + '">' + ICONS[id] + "<span>" + label + '</span></button>';
+    }).join("");
+    document.getElementById("app").innerHTML =
+      '<nav class="nav">' + nav + "</nav>" +
+      '<main class="main"><header class="top"><div><div class="brand">BUDGET</div><div class="sub" id="week-label"></div></div>' +
+      '<button type="button" class="btn btn-ghost" id="refresh">Refresh</button></header><div id="screen"></div></main>' +
+      '<div id="toast" class="toast" hidden></div>';
+    document.getElementById("refresh").onclick = function () { refresh(true); };
+    document.querySelectorAll("[data-screen]").forEach(function (btn) {
+      btn.onclick = function () { show(btn.getAttribute("data-screen")); };
+    });
+  }
+
+  function show(screen) {
+    state.screen = screen;
+    if (location.hash !== "#" + screen) history.replaceState(null, "", "#" + screen);
+    render();
+    window.scrollTo(0, 0);
+  }
+
+  function refresh(spin) {
+    if (spin) state.busy = true;
+    return api("webappGetHome").then(function (home) {
+      state.home = home;
+      state.error = "";
+      state.busy = false;
+      render();
+    }).catch(function (err) {
+      state.busy = false;
+      state.error = err.message;
+      render();
+    });
+  }
+
+  function clearCharts() {
+    state.charts.forEach(function (chart) { chart.destroy(); });
+    state.charts = [];
+  }
+
+  function render() {
+    clearCharts();
+    paintNav();
+    var home = state.home;
+    var label = document.getElementById("week-label");
+    if (home && home.ready) {
+      label.textContent = pretty(home.current.start) + " – " + pretty(home.current.end) + " · week " + home.current.weekNum;
+    } else {
+      label.textContent = "Weekly Budgets";
+    }
+    var html = "";
+    if (state.error) html += '<div class="banner">' + esc(state.error) + "</div>";
+    if (!home) {
+      html += '<div class="card"><div class="label">Loading your week</div></div>';
+    } else if (!home.ready) {
+      html += '<div class="card"><h1>No week yet</h1><p class="hint">' + esc(home.message || "") + "</p></div>";
+    } else if (state.screen === "home") html += renderHome(home);
+    else if (state.screen === "move") html += renderMove(home);
+    else if (state.screen === "income") html += renderIncome(home);
+    else if (state.screen === "predict") html += renderPredict(home);
+    else if (state.screen === "sort") html += renderSort(home);
+    else html += renderAll(home);
+    document.getElementById("screen").innerHTML = html;
+    bind();
+    if (state.screen === "home") drawCharts();
+    paintToast();
+  }
+
+  function paintNav() {
+    var count = state.home && state.home.sort ? state.home.sort.length : 0;
+    document.querySelectorAll("[data-screen]").forEach(function (btn) {
+      var id = btn.getAttribute("data-screen");
+      btn.className = id === state.screen ? "active" : "";
+      var old = btn.querySelector(".badge");
+      if (old) old.remove();
+      if (id === "sort" && count) {
+        var badge = document.createElement("span");
+        badge.className = "badge";
+        badge.textContent = count > 99 ? "99+" : String(count);
+        btn.appendChild(badge);
+      }
+    });
+  }
+
+  function renderHome(home) {
+    var env = home.envelopes;
+    var hot = env.leftForWeek < 0 ? " hero hot" : " hero";
+    var weekLabel = state.chartMode === "period" ? "Pay period" : "This week";
+    var moneyIn = state.chartMode === "period" ? home.period.paycheck : home.period.paycheckHalf;
+    var moneyOut = state.chartMode === "period" ? home.period.spent : env.spent;
+    return (
+      '<section class="card' + hot + '"><div class="label">' + (env.leftForWeek < 0 ? "Over this week" : "Left this week") + "</div>" +
+      '<div class="' + numClass(env.leftForWeek) + '">' + money(env.leftForWeek) + "</div>" +
+      '<div class="hint">Living Life and Stuff I Want</div></section>' +
+      '<div class="grid3">' +
+      mini("Living Life left", env.livingLife, "ll") +
+      mini("Stuff I Want left", env.stuff, "siw") +
+      mini("Essentials left", env.essentials, "ess") +
+      "</div>" +
+      '<div class="grid2">' +
+      mini("Spent", env.spent, "") +
+      mini("Half paycheck", home.period.paycheckHalf, "") +
+      "</div>" +
+      '<section class="card"><div class="goal-top"><div class="label" id="chart-title">' + weekLabel + "</div>" +
+      '<div class="chips"><button type="button" class="chip' + (state.chartMode === "week" ? " on" : "") + '" data-chart="week">Week</button>' +
+      '<button type="button" class="chip' + (state.chartMode === "period" ? " on" : "") + '" data-chart="period">Pay period</button></div></div>' +
+      '<div class="grid2" style="margin-top:12px">' +
+      mini("In", moneyIn, "") +
+      mini("Out", moneyOut, "") +
+      "</div>" +
+      catList(state.chartMode === "period" ? home.period.buckets : home.weekBuckets) +
+      '<div class="chart-box"><canvas id="cat-chart"></canvas></div></section>' +
+      '<section class="card"><div class="label">Recent weeks</div><div class="chart-box"><canvas id="trend-chart"></canvas></div></section>' +
+      renderGoals(home) +
+      renderFlow(home)
+    );
+  }
+
+  function mini(label, value, cls) {
+    return '<section class="card mini ' + cls + '"><div class="label">' + esc(label) + '</div><div class="' + numClass(value) + '">' + money(value) + "</div></section>";
+  }
+
+  function catList(buckets) {
+    var rows = [
+      ["Living Life", buckets["Living Life"], "var(--green)"],
+      ["Stuff I Want", buckets["Stuff I Want"], "var(--blue)"],
+      ["Essentials", buckets.Essentials, "var(--amber)"],
+      ["Uncategorized", buckets.Uncategorized, "var(--purple)"]
+    ];
+    return '<div class="lines">' + rows.filter(function (row) { return row[1]; }).map(function (row) {
+      return '<div class="line"><span><span style="color:' + row[2] + '">●</span> ' + esc(row[0]) + "</span><b>" + money(row[1]) + "</b></div>";
+    }).join("") + "</div>";
+  }
+
+  function renderGoals(home) {
+    var goals = home.goals;
+    var items = goals.items.map(function (goal) {
+      var pct = goal.pct == null ? null : Math.round(goal.pct * 100);
+      var width = pct == null ? 0 : Math.max(0, Math.min(100, pct));
+      var done = pct != null && pct >= 100;
+      var right = pct == null ? money(goal.saved) : (done ? "Done" : pct + "%");
+      return '<div style="margin-top:14px"><div class="goal-top"><b>' + esc(goal.name) + "</b><span>" + right + "</span></div>" +
+        '<div class="meta">' + (goal.target ? (done ? money(goal.saved) + " saved · goal " + money(goal.target) : money(goal.saved) + " of " + money(goal.target)) : money(goal.saved)) + "</div>" +
+        (goal.target ? '<div class="track"><div class="fill' + (done ? " done" : "") + '" style="width:' + width + '%"></div></div>' : "") +
+        "</div>";
+    }).join("");
+    return '<section class="card save"><div class="label">Total saved</div><div class="num" style="font-size:40px">' + money(goals.total) + "</div>" +
+      '<div class="line" style="margin-top:8px"><span class="label">Unassigned</span><b class="gold">' + money(goals.unassigned) + "</b></div>" +
+      items + "</section>";
+  }
+
+  function renderFlow(home) {
+    var flow = home.flow;
+    var bal = home.balances;
+    var off = flow.difference;
+    var lines = [
+      ["Paycheck in", flow.paycheckIn],
+      ["Essentials", flow.essentials],
+      ["Living Life", flow.livingLife],
+      ["Stuff I Want", flow.stuff],
+      ["Other", flow.other],
+      ["Saved and transfers", flow.savedAndTransfers],
+      ["Card charges", flow.discoverCharges],
+      ["Card payments", flow.cardPayments]
+    ].filter(function (line) { return line[1]; });
+    var extra = [
+      ["Savings", bal.savings],
+      ["Discover", bal.discover],
+      ["Apple Card", bal.apple],
+      ["CDs", bal.cds]
+    ].filter(function (line) { return line[1] != null; });
+    return '<section class="card"><div class="label">Checking</div><div class="num" style="font-size:40px">' + money(flow.actual != null ? flow.actual : bal.checking) + "</div>" +
+      '<div class="line" style="margin-top:8px"><span class="label">Off by</span><b class="' + (off && Math.abs(off) >= 1 ? "neg" : "pos") + '">' + money(off) + "</b></div>" +
+      '<div class="lines">' + extra.concat(lines).map(function (line) {
+        return '<div class="line"><span>' + esc(line[0]) + "</span><b>" + money(line[1]) + "</b></div>";
+      }).join("") + "</div></section>";
+  }
+
+  function renderMove(home) {
+    var kinds = [
+      ["savings", "Into savings"],
+      ["between", "Between goals"],
+      ["account", "Bank to bank"],
+      ["cd", "Into a CD"]
+    ];
+    var goals = ["Unassigned"].concat(home.goalNames || []);
+    var accounts = ["Checking", "Savings account", "Discover", "Apple Card"];
+    var form = "";
+    if (state.moveKind === "savings") {
+      form += fieldChips("Goal", "goal", goals, "Unassigned");
+    } else if (state.moveKind === "between") {
+      form += fieldChips("From", "fromGoal", goals, goals[0]);
+      form += fieldChips("To", "toGoal", goals, goals[1] || goals[0]);
+    } else if (state.moveKind === "account") {
+      form += fieldChips("From", "fromAccount", accounts, "Checking");
+      form += fieldChips("To", "toAccount", accounts, "Savings account");
+    }
+    return '<h1>Move money</h1><div class="grid2" style="margin-bottom:12px">' + kinds.map(function (kind) {
+      return '<button type="button" class="btn btn-ghost' + (state.moveKind === kind[0] ? " mode-on" : "") + '" data-kind="' + kind[0] + '">' + kind[1] + "</button>";
+    }).join("") + "</div>" +
+      '<section class="card"><div class="field"><span class="label">Amount</span><input class="amount" id="move-amount" inputmode="decimal" placeholder="0.00"></div>' +
+      '<div class="field"><span class="label">Date</span><input id="move-date" type="date" value="' + esc(home.today) + '"></div>' +
+      form +
+      '<p class="hint" id="move-where"></p>' +
+      '<button type="button" class="btn btn-green btn-block" id="move-save">Save</button></section>';
+  }
+
+  function fieldChips(label, name, options, selected) {
+    return '<div class="field"><span class="label">' + esc(label) + '</span><div class="chips" data-chip-group="' + name + '">' +
+      options.map(function (option) {
+        var on = option === selected ? " on" : "";
+        return '<button type="button" class="chip' + on + '" data-value="' + esc(option) + '">' + esc(option) + "</button>";
+      }).join("") + "</div></div>";
+  }
+
+  function selectedChip(name) {
+    var group = document.querySelector('[data-chip-group="' + name + '"] .chip.on');
+    return group ? group.getAttribute("data-value") : "";
+  }
+
+  function renderIncome(home) {
+    var cells = home.paycheckCell.pair || [];
+    var shown = cells.filter(function (cell) { return cell.exists; });
+    var current = shown.length ? shown[0].amount : null;
+    var same = shown.every(function (cell) { return cell.amount === current; });
+    var now = same ? money(current) : shown.map(function (cell) { return cell.sheet + " " + money(cell.amount); }).join(" · ");
+    var prefill = state.incomePrefill != null ? String(state.incomePrefill) : "";
+    state.incomePrefill = null;
+    return '<h1>Income</h1><section class="card"><div class="label">On the sheet now</div><div class="num" style="font-size:40px">' + esc(now) + "</div>" +
+      '<p class="hint">Full paycheck in C21 on both weeks.</p></section>' +
+      '<section class="card"><div class="field"><span class="label">Amount</span><input class="amount" id="income-amount" inputmode="decimal" value="' + esc(prefill) + '" placeholder="0.00"></div>' +
+      '<div class="field"><span class="label">Date</span><input id="income-date" type="date" value="' + esc(home.today) + '"></div>' +
+      '<p class="hint" id="income-where"></p>' +
+      '<div class="stack"><button type="button" class="btn btn-green" id="income-set">Set paycheck</button>' +
+      '<button type="button" class="btn btn-blue" id="income-add">Add other income</button></div></section>';
+  }
+
+  function renderPredict(home) {
+    var settings = home.settings || {};
+    var hourly = state.predict.hourlyRate !== "" ? state.predict.hourlyRate : (settings.hourlyRate || 26.5);
+    var phoneOn = state.predict.phone !== false;
+    return '<h1>Paycheck</h1><div class="seg">' +
+      '<button type="button" class="btn ' + (state.predict.mode === "whole" ? "btn-green" : "btn-ghost") + '" data-mode="whole">Full check</button>' +
+      '<button type="button" class="btn ' + (state.predict.mode === "half" ? "btn-green" : "btn-ghost") + '" data-mode="half">One week</button></div>' +
+      '<div class="chips" style="margin-bottom:12px"><button type="button" class="chip' + (phoneOn ? " on" : "") + '" id="phone-toggle">Phone reimb</button></div>' +
+      '<div class="field"><span class="label">Hourly</span><input id="hourly-rate" inputmode="decimal" value="' + esc(hourly) + '"></div>' +
+      stepper("Regular hours", "regular") +
+      stepper("Overtime", "overtime") +
+      stepper("Holiday hours", "holiday") +
+      '<section class="card" style="margin-top:12px"><div class="label">Net</div><div class="num net" id="net-value"></div>' +
+      '<div class="lines" id="net-lines"></div>' +
+      '<div class="label" style="margin-top:14px">Earnings</div><div class="lines" id="earn-lines"></div>' +
+      '<div class="label" style="margin-top:14px">Taken out</div><div class="lines" id="deduct-lines"></div>' +
+      '<button type="button" class="btn btn-blue btn-block" id="use-income" style="margin-top:14px">Use this on Income</button></section>' +
+      '<section class="card"><button type="button" class="btn btn-ghost btn-block" id="extras-toggle">Extras</button><div id="extras" hidden>' +
+      extraField("PTO hours", "pto", state.predict.pto) +
+      extraField("Incentive", "incentive", state.predict.incentive) +
+      extraField("Bonus", "bonus", state.predict.bonus) +
+      extraField("OT rate override", "otRate", state.predict.otRate) +
+      '<p class="hint">One week uses 52 pay periods and halves phone, LTO, and GTL.</p></div></section>';
+  }
+
+  function stepper(label, key) {
+    return '<div class="field"><span class="label">' + esc(label) + '</span><div class="stepper">' +
+      '<button type="button" data-step="' + key + '" data-dir="-1">−</button>' +
+      '<input id="hours-' + key + '" inputmode="decimal" value="' + esc(state.predict[key]) + '">' +
+      '<button type="button" data-step="' + key + '" data-dir="1">+</button></div></div>';
+  }
+
+  function extraField(label, key, value) {
+    return '<div class="field"><span class="label">' + esc(label) + '</span><input id="extra-' + key + '" inputmode="decimal" value="' + esc(value) + '"></div>';
+  }
+
+  function payLine(label, amount) {
+    if (!amount) return "";
+    return '<div class="line"><span>' + esc(label) + "</span><b>" + money(amount) + "</b></div>";
+  }
+
+  function currentPay() {
+    var home = state.home || {};
+    var hourly = state.predict.hourlyRate !== "" ? state.predict.hourlyRate : ((home.settings && home.settings.hourlyRate) || 26.5);
+    return webappPredictPaycheck({
+      mode: state.predict.mode,
+      regularHours: state.predict.regular,
+      overtimeHours: state.predict.overtime,
+      holidayHours: state.predict.holiday,
+      ptoHours: state.predict.pto,
+      incentive: state.predict.incentive,
+      bonus: state.predict.bonus,
+      otRate: state.predict.otRate,
+      phone: state.predict.phone !== false
+    }, { hourlyRate: hourly });
+  }
+
+  function paintNet() {
+    var pay = currentPay();
+    var net = document.getElementById("net-value");
+    if (!net) return;
+    var earn = pay.earnings;
+    var take = pay.deductions;
+    net.textContent = money(pay.net);
+    document.getElementById("net-lines").innerHTML =
+      payLine("Gross", pay.gross) +
+      payLine("Taxes", pay.taxes) +
+      '<div class="line"><span>401K 6%</span><b>' + money(pay.k401) + "</b></div>" +
+      '<div class="line"><span>401K match</span><b>' + money(pay.match) + "</b></div>";
+    document.getElementById("earn-lines").innerHTML =
+      payLine("Regular", earn.regular) +
+      payLine("Overtime", earn.overtime) +
+      payLine("Gold 2nd shift 10%", earn.shift) +
+      payLine("Gold 2nd shift OT 15%", earn.shiftOt) +
+      payLine("Holiday", earn.holiday) +
+      payLine("PTO", earn.pto) +
+      payLine("Incentive", earn.incentive) +
+      payLine("Bonus", earn.bonus) +
+      payLine("LTO", earn.lto) +
+      payLine("Phone reimb", earn.phone);
+    document.getElementById("deduct-lines").innerHTML =
+      payLine("Federal", take.federal) +
+      payLine("SS", take.socialSecurity) +
+      payLine("Medicare", take.medicare) +
+      payLine("MI 4.25%", take.michigan) +
+      payLine("Ltd tax option", take.lto) +
+      payLine("401K 6%", take.k401);
+  }
+
+  function renderSort(home) {
+    if (!home.sort.length) {
+      return '<h1>Sort</h1><section class="card hero"><div class="num">All sorted</div><p class="hint">Nothing is sitting in Uncategorized.</p></section>';
+    }
+    return '<h1>Sort</h1>' + home.sort.map(function (item) {
+      var key = esc(item.sheet) + "-" + item.row;
+      return '<article class="card" id="sort-' + key + '"><div class="sort-top"><div><div class="merchant">' + esc(item.merchant) + "</div>" +
+        '<div class="meta">' + esc(pretty(item.date)) + " · " + esc(item.sheet) + (item.from ? " · " + esc(item.from) : "") + "</div></div>" +
+        '<div class="amt">' + money(item.amount) + "</div></div>" +
+        '<div class="rowbtns" style="margin-top:12px">' +
+        '<button type="button" class="btn btn-green" data-assign="Living Life" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">Living Life</button>' +
+        '<button type="button" class="btn btn-blue" data-assign="Stuff I Want" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">Stuff I Want</button>' +
+        '<button type="button" class="btn btn-amber" data-assign="Essentials" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">Essentials</button></div>' +
+        '<button type="button" class="btn btn-ghost btn-block" data-more="' + key + '" style="margin-top:8px">More</button>' +
+        '<div id="more-' + key + '" hidden>' + moreTypes(item) + goalPicker(item, home) + "</div></article>";
+    }).join("");
+  }
+
+  function moreTypes(item) {
+    var types = ["Credit Card Payment", "Account Transfer", "CD Transfer", "Financing"];
+    return '<div class="chips" style="margin-top:10px">' + types.map(function (type) {
+      return '<button type="button" class="chip" data-assign="' + esc(type) + '" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">' + esc(shortType(type)) + "</button>";
+    }).join("") + "</div>";
+  }
+
+  function shortType(type) {
+    return {
+      "Savings Transfer": "Savings",
+      "Credit Card Payment": "Card payment",
+      "Account Transfer": "Bank transfer",
+      "CD Transfer": "CD",
+      Financing: "Financing"
+    }[type] || type;
+  }
+
+  function goalPicker(item, home) {
+    var goals = ["Unassigned"].concat(home.goalNames || []);
+    return '<div class="label" style="margin-top:10px">Savings goal</div><div class="chips">' + goals.map(function (goal) {
+      return '<button type="button" class="chip" data-assign="Savings Transfer" data-goal="' + esc(goal) + '" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">' + esc(goal) + "</button>";
+    }).join("") + "</div>";
+  }
+
+  function renderAll(home) {
+    var chips = [
+      ["spend", "Spending"],
+      ["Living Life", "Living Life"],
+      ["Stuff I Want", "Stuff"],
+      ["Essentials", "Essentials"],
+      ["transfers", "Transfers"],
+      ["Credit Card Payment", "Cards"],
+      ["all", "All"]
+    ];
+    var rows = filteredPurchases(home);
+    var total = rows.reduce(function (sum, row) { return sum + row.amount; }, 0);
+    return '<h1>Purchases</h1><div class="field"><input id="search" placeholder="Search" value="' + esc(state.query) + '"></div>' +
+      '<div class="chips" style="margin-bottom:12px">' + chips.map(function (chip) {
+        return '<button type="button" class="chip' + (state.filter === chip[0] ? " on" : "") + '" data-filter="' + esc(chip[0]) + '">' + esc(chip[1]) + "</button>";
+      }).join("") + "</div>" +
+      '<section class="card"><div class="label" id="shown-count">' + rows.length + ' shown</div><div class="num" id="shown-total" style="font-size:36px">' + money(total) + "</div></section>" +
+      '<div id="purchase-list">' + rows.map(purchaseRow).join("") + (rows.length ? "" : '<section class="card"><div class="label">Nothing matches.</div></section>') + "</div>";
+  }
+
+  function purchaseRow(row) {
+    return '<section class="card" style="padding:12px 14px"><div class="purchase"><div><div class="merchant">' + esc(row.merchant) + "</div>" +
+      '<div class="meta">' + esc(pretty(row.date)) + " · " + esc(row.sheet) + (row.goal ? " · " + esc(row.goal) : "") + "</div></div>" +
+      '<div style="text-align:right"><div class="amt">' + money(row.amount) + '</div><div class="meta">' + esc(row.type) + "</div></div></div></section>";
+  }
+
+  function filteredPurchases(home) {
+    var q = state.query.trim().toLowerCase();
+    return (home.purchases || []).filter(function (row) {
+      if (!matchesFilter(row)) return false;
+      if (!q) return true;
+      return (row.merchant + " " + row.type + " " + row.sheet + " " + row.goal + " " + row.note).toLowerCase().indexOf(q) >= 0;
+    });
+  }
+
+  function matchesFilter(row) {
+    var filter = state.filter;
+    if (filter === "all") return true;
+    if (filter === "spend") return row.type === "Living Life" || row.type === "Stuff I Want" || row.type === "Essentials" || row.type === "Financing";
+    if (filter === "transfers") return row.type === "Account Transfer" || row.type === "Savings Transfer" || row.type === "CD Transfer";
+    return row.type === filter;
+  }
+
+  function bind() {
+    document.querySelectorAll("[data-chart]").forEach(function (btn) {
+      btn.onclick = function () {
+        state.chartMode = btn.getAttribute("data-chart");
+        render();
+      };
+    });
+    document.querySelectorAll("[data-kind]").forEach(function (btn) {
+      btn.onclick = function () {
+        state.moveKind = btn.getAttribute("data-kind");
+        render();
+      };
+    });
+    document.querySelectorAll("[data-chip-group]").forEach(function (group) {
+      group.querySelectorAll(".chip").forEach(function (chip) {
+        chip.onclick = function () {
+          group.querySelectorAll(".chip").forEach(function (other) { other.classList.remove("on"); });
+          chip.classList.add("on");
+        };
+      });
+    });
+    var moveDate = document.getElementById("move-date");
+    if (moveDate) {
+      var where = document.getElementById("move-where");
+      var paintWhere = function () { where.textContent = whereText(moveDate.value); };
+      moveDate.onchange = paintWhere;
+      paintWhere();
+      document.getElementById("move-save").onclick = saveMove;
+    }
+    var incomeDate = document.getElementById("income-date");
+    if (incomeDate) {
+      var incomeWhere = document.getElementById("income-where");
+      var paintIncome = function () { incomeWhere.textContent = whereText(incomeDate.value); };
+      incomeDate.onchange = paintIncome;
+      paintIncome();
+      document.getElementById("income-set").onclick = function () { saveIncome("set"); };
+      document.getElementById("income-add").onclick = function () { saveIncome("add"); };
+    }
+    if (document.getElementById("net-value")) {
+      document.querySelectorAll("[data-mode]").forEach(function (btn) {
+        btn.onclick = function () { setMode(btn.getAttribute("data-mode")); };
+      });
+      document.querySelectorAll("[data-step]").forEach(function (btn) {
+        btn.onclick = function () { bumpHours(btn.getAttribute("data-step"), Number(btn.getAttribute("data-dir"))); };
+      });
+      ["regular", "overtime", "holiday"].forEach(function (key) {
+        document.getElementById("hours-" + key).oninput = function (event) {
+          state.predict[key] = Math.max(0, Number(event.target.value) || 0);
+          paintNet();
+        };
+      });
+      ["pto", "incentive", "bonus", "otRate"].forEach(function (key) {
+        var box = document.getElementById("extra-" + key);
+        if (!box) return;
+        box.oninput = function (event) {
+          state.predict[key] = event.target.value;
+          paintNet();
+        };
+      });
+      document.getElementById("phone-toggle").onclick = function () {
+        state.predict.phone = state.predict.phone === false;
+        render();
+      };
+      document.getElementById("hourly-rate").oninput = function (event) {
+        state.predict.hourlyRate = event.target.value;
+        paintNet();
+      };
+      document.getElementById("hourly-rate").onchange = saveHourly;
+      document.getElementById("use-income").onclick = function () {
+        state.incomePrefill = currentPay().net;
+        show("income");
+      };
+      document.getElementById("extras-toggle").onclick = function () {
+        var box = document.getElementById("extras");
+        box.hidden = !box.hidden;
+      };
+      paintNet();
+    }
+    document.querySelectorAll("[data-more]").forEach(function (btn) {
+      btn.onclick = function () {
+        var box = document.getElementById("more-" + btn.getAttribute("data-more"));
+        box.hidden = !box.hidden;
+      };
+    });
+    document.querySelectorAll("[data-assign]").forEach(function (btn) {
+      btn.onclick = function () {
+        assignPurchase({
+          sheet: btn.getAttribute("data-sheet"),
+          row: Number(btn.getAttribute("data-row")),
+          type: btn.getAttribute("data-assign"),
+          goal: btn.getAttribute("data-goal") || ""
+        });
+      };
+    });
+    var search = document.getElementById("search");
+    if (search) {
+      search.oninput = function () {
+        state.query = search.value;
+        var rows = filteredPurchases(state.home);
+        var total = rows.reduce(function (sum, row) { return sum + row.amount; }, 0);
+        document.getElementById("purchase-list").innerHTML = rows.map(purchaseRow).join("") || '<section class="card"><div class="label">Nothing matches.</div></section>';
+        var label = document.getElementById("shown-count");
+        var num = document.getElementById("shown-total");
+        if (label) label.textContent = rows.length + " shown";
+        if (num) num.textContent = money(total);
+      };
+      document.querySelectorAll("[data-filter]").forEach(function (btn) {
+        btn.onclick = function () {
+          state.filter = btn.getAttribute("data-filter");
+          var keep = state.query;
+          render();
+          var box = document.getElementById("search");
+          if (box) { box.value = keep; box.focus(); }
+        };
+      });
+    }
+  }
+
+  function whereText(iso) {
+    var week = webappFindWeek(state.home.weeks || [], iso);
+    if (!week) return "That date is not on the Weeks tab.";
+    if (!week.hasTab) return "No tab for " + week.name + " yet.";
+    return "Goes on " + week.name;
+  }
+
+  function saveMove() {
+    var body = {
+      kind: state.moveKind,
+      amount: document.getElementById("move-amount").value,
+      date: document.getElementById("move-date").value,
+      goal: selectedChip("goal"),
+      fromGoal: selectedChip("fromGoal"),
+      toGoal: selectedChip("toGoal"),
+      fromAccount: selectedChip("fromAccount"),
+      toAccount: selectedChip("toAccount")
+    };
+    lock(true);
+    api("webappSaveMove", body).then(function (res) {
+      state.home = res.home;
+      lock(false);
+      document.getElementById("move-amount").value = "";
+      paintNav();
+      toast(res.message);
+    }).catch(fail);
+  }
+
+  function saveIncome(mode) {
+    lock(true);
+    api("webappSaveIncome", {
+      mode: mode,
+      amount: document.getElementById("income-amount").value,
+      date: document.getElementById("income-date").value
+    }).then(function (res) {
+      state.home = res.home;
+      lock(false);
+      render();
+      toast(res.message);
+    }).catch(fail);
+  }
+
+  function assignPurchase(body) {
+    var card = document.getElementById("sort-" + body.sheet + "-" + body.row);
+    var previous = (state.home.sort || []).filter(function (item) {
+      return item.sheet === body.sheet && item.row === body.row;
+    })[0];
+    if (card) card.remove();
+    api("webappAssign", body).then(function (res) {
+      state.home = res.home;
+      paintNav();
+      state.undo = previous ? { sheet: previous.sheet, row: previous.row, type: "Uncategorized", goal: "" } : null;
+      toast(res.message, !!previous);
+    }).catch(function (err) {
+      state.error = err.message;
+      refresh(false);
+    });
+  }
+
+  function saveHourly() {
+    var input = document.getElementById("hourly-rate");
+    if (!input) return;
+    var clean = webappNormalizePaySettings({ hourlyRate: input.value });
+    state.predict.hourlyRate = String(clean.hourlyRate);
+    input.value = state.predict.hourlyRate;
+    if (state.home) state.home.settings = clean;
+    paintNet();
+    api("webappSaveSettings", clean).then(function (res) {
+      if (state.home) state.home.settings = res.settings;
+    }).catch(function () {});
+  }
+
+  function setMode(mode) {
+    state.predict.mode = mode;
+    render();
+  }
+
+  function bumpHours(key, dir) {
+    var input = document.getElementById("hours-" + key);
+    var next = Math.max(0, (Number(input.value) || 0) + dir);
+    input.value = String(next);
+    state.predict[key] = next;
+    paintNet();
+  }
+
+  function lock(on) {
+    state.busy = on;
+    document.querySelectorAll("#screen .btn").forEach(function (btn) { btn.disabled = on; });
+  }
+
+  function fail(err) {
+    state.busy = false;
+    lock(false);
+    toast(err.message || "Could not save");
+  }
+
+  function toast(message, undo) {
+    state.toast = { message: message, undo: !!undo };
+    paintToast();
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      state.toast = null;
+      state.undo = null;
+      paintToast();
+    }, 5000);
+  }
+
+  function paintToast() {
+    var el = document.getElementById("toast");
+    if (!el) return;
+    if (!state.toast) { el.hidden = true; return; }
+    el.hidden = false;
+    el.innerHTML = "<span>" + esc(state.toast.message) + "</span>" +
+      (state.toast.undo ? '<button type="button" class="btn btn-ghost" id="undo">Undo</button>' : "");
+    var undo = document.getElementById("undo");
+    if (undo) undo.onclick = function () {
+      var body = state.undo;
+      state.toast = null;
+      state.undo = null;
+      paintToast();
+      if (body) assignPurchase(body);
+    };
+  }
+
+  function drawCharts() {
+    if (typeof Chart === "undefined" || !state.home || !state.home.ready) {
+      document.querySelectorAll(".chart-box").forEach(function (box) { box.hidden = true; });
+      return;
+    }
+    var buckets = state.chartMode === "period" ? state.home.period.buckets : state.home.weekBuckets;
+    var slices = [
+      ["Living Life", buckets["Living Life"], "#3dbe7a"],
+      ["Stuff I Want", buckets["Stuff I Want"], "#5b8cff"],
+      ["Essentials", buckets.Essentials, "#ffb020"],
+      ["Uncategorized", buckets.Uncategorized, "#c084fc"],
+      ["Other", buckets.Other, "#8b9bb4"]
+    ].filter(function (slice) { return slice[1] > 0; });
+    if (slices.length && document.getElementById("cat-chart")) {
+      state.charts.push(new Chart(document.getElementById("cat-chart"), {
+        type: "doughnut",
+        data: {
+          labels: slices.map(function (slice) { return slice[0]; }),
+          datasets: [{ data: slices.map(function (slice) { return slice[1]; }), backgroundColor: slices.map(function (slice) { return slice[2]; }), borderWidth: 0 }]
+        },
+        options: { responsive: true, maintainAspectRatio: false, cutout: "62%", plugins: { legend: { display: false } } }
+      }));
+    }
+    var trend = state.home.trend || [];
+    if (trend.length && document.getElementById("trend-chart")) {
+      state.charts.push(new Chart(document.getElementById("trend-chart"), {
+        type: "bar",
+        data: {
+          labels: trend.map(function (point) { return point.label; }),
+          datasets: [{
+            data: trend.map(function (point) { return point.spent; }),
+            backgroundColor: trend.map(function (point, index) { return index === trend.length - 1 ? "#ffe27a" : "#3d6bff"; }),
+            borderRadius: 8
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { display: false } },
+          scales: {
+            x: { grid: { display: false }, ticks: { maxRotation: 0, minRotation: 0, autoSkip: true, maxTicksLimit: 6 } },
+            y: { grid: { color: "rgba(255,255,255,0.06)" }, ticks: { callback: function (value) { return "$" + value; } } }
+          }
+        }
+      }));
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})();
+</script>

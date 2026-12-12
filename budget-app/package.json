@@ -1,0 +1,9 @@
+{
+  "name": "weekly-budgets-webapp",
+  "private": true,
+  "scripts": {
+    "test": "node --test test/logic.test.js",
+    "embed": "node tools/embed-logic.js",
+    "preview": "node preview/serve.js"
+  }
+}
