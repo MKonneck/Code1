@@ -52,7 +52,7 @@ That is "run as me" and "only me." Leave the Gmail, Drive, and Calendar services
 
 ## Paycheck math
 
-$26.50 an hour. A whole check uses 26 pay periods and the 2026 IRS Pub 15-T percentage method, single, standard withholding (Step 2 not checked). Michigan is 4.25% after one $5,900 exemption. FICA is 7.65%, and Social Security stops at the 2026 wage base of $184,500. Phone, LTO, and GTL start at $0 because the sheet does not list them. Half mode uses 52 periods and cuts those three in half. Eighty straight hours with these defaults nets about $1,707. The September checks in C21 were about $1,920, so match a stub with hours and the three deductions under Rates. Rates are stored in the script properties, not on a new sheet tab.
+$26.50 an hour, editable. Phone reimbursement ($11.54), LTO ($6.57), and GTL ($0.14) are fixed from the pay stub. The check adds a 10% second-shift premium and 15% on overtime hours, takes 6% 401(k) (and shows the 4% match), and taxes incentive and bonus as supplemental wages at 22%. One week uses 52 federal periods and halves phone, LTO, and GTL. Defaults are 80 regular hours and 8 overtime, with the phone reimbursement on. Two real stubs are the test: 76.18 regular + 8.03 OT + $292.62 incentive + $500 bonus nets $2,424.75, and 72.62 regular + 12 holiday + 12 PTO nets $2,042.51. Only the hourly rate is saved, in the script properties.
 
 ## Optional clasp
 

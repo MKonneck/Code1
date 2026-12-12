@@ -82,7 +82,7 @@ function webappSaveSettings(settings) {
   PropertiesService.getScriptProperties().setProperty(WEBAPP_SETTINGS_KEY, JSON.stringify(clean));
   return {
     settings: clean,
-    sample: webappPredictPaycheck({ mode: "whole", regularHours: 80, overtimeHours: 0, holidayHours: 0 }, clean)
+    sample: webappPredictPaycheck({ regularHours: 80, overtimeHours: 8, phone: true }, clean)
   };
 }
 

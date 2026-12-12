@@ -13,75 +13,63 @@ function fresh() {
   return ctx;
 }
 
-test("80-hour paycheck matches the 2026 Pub 15-T worksheet", () => {
+test("stub A matches the overtime, incentive, and bonus check to the cent", () => {
   const ctx = loadContext({ sheets: {} });
-  const pay = ctx.webappPredictPaycheck(
-    { mode: "whole", regularHours: 80, overtimeHours: 0, holidayHours: 0 },
-    ctx.webappDefaultPaySettings()
-  );
-  assert.equal(pay.gross, 2120);
-  assert.equal(pay.periods, 26);
-  assert.equal(pay.adjustedAnnual, 46520);
-  assert.equal(pay.annualFederal, 4434.4);
-  assert.equal(pay.federal, 170.55);
-  assert.equal(pay.socialSecurity, 131.44);
-  assert.equal(pay.medicare, 30.74);
-  assert.equal(pay.fica, 162.18);
-  assert.equal(pay.michigan, 80.46);
-  assert.equal(pay.phone, 0);
-  assert.equal(pay.net, 1706.81);
+  const pay = ctx.webappPredictPaycheck({
+    reg: 76.18,
+    ot: 8.03,
+    inc: 292.62,
+    bonus: 500,
+    phone: true,
+    otRate: 42.7882
+  }, ctx.webappDefaultPaySettings());
+  assert.equal(pay.gross, 3406.89);
+  assert.equal(pay.fit, 375.06);
+  assert.equal(pay.ss, 211.24);
+  assert.equal(pay.med, 49.4);
+  assert.equal(pay.mi, 136.15);
+  assert.equal(pay.k401, 203.72);
+  assert.equal(pay.net, 2424.75);
 });
 
-test("half paycheck uses 52 periods and halves the fixed deductions", () => {
+test("stub B matches the holiday and PTO check to the cent", () => {
   const ctx = loadContext({ sheets: {} });
-  const settings = Object.assign(ctx.webappDefaultPaySettings(), { phone: 10, lto: 4, gtl: 2 });
-  const half = ctx.webappPredictPaycheck(
-    { mode: "half", regularHours: 40, overtimeHours: 0, holidayHours: 0 },
-    settings
-  );
-  const whole = ctx.webappPredictPaycheck(
-    { mode: "whole", regularHours: 80, overtimeHours: 0, holidayHours: 0 },
-    settings
-  );
+  const pay = ctx.webappPredictPaycheck({
+    reg: 72.62,
+    hol: 12,
+    pto: 12,
+    phone: true
+  }, ctx.webappDefaultPaySettings());
+  assert.equal(pay.gross, 2770.98);
+  assert.equal(pay.fit, 233.61);
+  assert.equal(pay.ss, 171.81);
+  assert.equal(pay.med, 40.18);
+  assert.equal(pay.mi, 110.74);
+  assert.equal(pay.k401, 165.56);
+  assert.equal(pay.net, 2042.51);
+});
+
+test("one week uses 52 periods and halves phone, LTO, and GTL", () => {
+  const ctx = loadContext({ sheets: {} });
+  const whole = ctx.webappPredictPaycheck({
+    regularHours: 80,
+    overtimeHours: 8,
+    phone: true
+  }, ctx.webappDefaultPaySettings());
+  const half = ctx.webappPredictPaycheck({
+    regularHours: 80,
+    overtimeHours: 8,
+    phone: true,
+    mode: "half"
+  }, ctx.webappDefaultPaySettings());
+  assert.equal(whole.periods, 26);
   assert.equal(half.periods, 52);
-  assert.equal(half.gross, 1060);
-  assert.equal(half.adjustedAnnual, whole.adjustedAnnual);
-  assert.equal(half.federal, 85.28);
-  assert.equal(half.phone, 5);
-  assert.equal(half.lto, 2);
-  assert.equal(half.gtl, 1);
-  assert.equal(half.socialSecurity, 65.72);
-  assert.equal(half.medicare, 15.37);
-  assert.equal(half.michigan, 40.23);
-  assert.equal(half.net, 845.4);
-  assert.equal(whole.phone, 10);
-  assert.equal(whole.federal, 170.55);
-});
-
-test("overtime is 1.5x, holiday defaults to straight time, step 2 uses the other table", () => {
-  const ctx = loadContext({ sheets: {} });
-  const settings = ctx.webappDefaultPaySettings();
-  const ot = ctx.webappPredictPaycheck({ mode: "whole", regularHours: 80, overtimeHours: 2, holidayHours: 8 }, settings);
-  assert.equal(ot.gross, 2120 + 2 * 26.5 * 1.5 + 8 * 26.5);
-  const step2 = ctx.webappPredictPaycheck(
-    { mode: "whole", regularHours: 80, overtimeHours: 0, holidayHours: 0 },
-    Object.assign(settings, { step2Checked: true })
-  );
-  assert.equal(step2.adjustedAnnual, 55120);
-  assert.equal(step2.annualFederal, 7711.4);
-  assert.equal(step2.federal, 296.59);
-});
-
-test("social security stops at the wage base and extra Medicare starts over $200,000", () => {
-  const ctx = loadContext({ sheets: {} });
-  const settings = Object.assign(ctx.webappDefaultPaySettings(), {
-    ytdSocialSecurityWages: 184000,
-    ytdMedicareWages: 199000
-  });
-  const pay = ctx.webappPredictPaycheck({ mode: "whole", regularHours: 80, overtimeHours: 0, holidayHours: 0 }, settings);
-  assert.equal(pay.socialSecurity, 31);
-  assert.equal(pay.additionalMedicare, 10.08);
-  assert.equal(pay.fica, ctx.webappRound2(31 + 30.74 + 10.08));
+  assert.equal(whole.earnings.phone, 11.54);
+  assert.equal(half.earnings.phone, 5.77);
+  assert.equal(whole.earnings.lto, 6.57);
+  assert.equal(half.earnings.lto, 3.285);
+  assert.ok(half.federal !== whole.federal);
+  assert.equal(ctx.webappNormalizePaySettings({ hourlyRate: 26.5, phone: 99, lto: 1 }).phone, undefined);
 });
 
 test("the phone page carries the same paycheck logic as the script", () => {
@@ -305,11 +293,13 @@ test("sheet fixture: money flow uses the same weeks as the tab formulas", { skip
 
 test("settings round-trip and a full log refuses another row", { skip: !fixture }, () => {
   const ctx = fresh();
-  const saved = ctx.webappSaveSettings({ hourlyRate: 27, phone: 8, lto: 2, gtl: 1, michiganExemptions: 1 });
+  const saved = ctx.webappSaveSettings({ hourlyRate: 27, phone: 8, lto: 2, gtl: 1 });
   assert.equal(saved.settings.hourlyRate, 27);
-  assert.equal(saved.settings.phone, 8);
-  assert.equal(ctx.webappLoadSettings_().gtl, 1);
-  assert.equal(saved.sample.gross, 2160);
+  assert.equal(saved.settings.phone, undefined);
+  assert.equal(ctx.webappLoadSettings_().hourlyRate, 27);
+  const expected = ctx.webappPredictPaycheck({ regularHours: 80, overtimeHours: 8, phone: true }, { hourlyRate: 27 });
+  assert.equal(saved.sample.gross, expected.gross);
+  assert.equal(saved.sample.net, expected.net);
 
   const sheet = ctx.__ss.getSheetByName("Nov 27 - 2");
   for (let row = 4; row <= 212; row++) sheet.setCell(row, 8, "2026-12-08");

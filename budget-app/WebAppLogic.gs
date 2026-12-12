@@ -49,30 +49,20 @@ var WEBAPP_DISCOVER_EXCLUDED = {
   "Account Transfer": true
 };
 
-// 2026 Pub 15-T, Worksheet 1A, Percentage Method for Automated Payroll
-// Systems. Single or Married Filing Separately, standard schedule
-// (W-4 Step 2 box NOT checked). Column A is "over", C is the base tax.
-var WEBAPP_FED_STANDARD_SINGLE = [
-  { atLeast: 0, lessThan: 7500, base: 0, rate: 0, over: 0 },
-  { atLeast: 7500, lessThan: 19900, base: 0, rate: 0.10, over: 7500 },
-  { atLeast: 19900, lessThan: 57900, base: 1240, rate: 0.12, over: 19900 },
-  { atLeast: 57900, lessThan: 113200, base: 5800, rate: 0.22, over: 57900 },
-  { atLeast: 113200, lessThan: 209275, base: 17966, rate: 0.24, over: 113200 },
-  { atLeast: 209275, lessThan: 263725, base: 41024, rate: 0.32, over: 209275 },
-  { atLeast: 263725, lessThan: 648100, base: 58448, rate: 0.35, over: 263725 },
-  { atLeast: 648100, lessThan: Infinity, base: 192979.25, rate: 0.37, over: 648100 }
-];
-
-// Same publication, Step 2 checkbox schedule, Single.
-var WEBAPP_FED_STEP2_SINGLE = [
-  { atLeast: 0, lessThan: 8050, base: 0, rate: 0, over: 0 },
-  { atLeast: 8050, lessThan: 14250, base: 0, rate: 0.10, over: 8050 },
-  { atLeast: 14250, lessThan: 33250, base: 620, rate: 0.12, over: 14250 },
-  { atLeast: 33250, lessThan: 60900, base: 2900, rate: 0.22, over: 33250 },
-  { atLeast: 60900, lessThan: 108938, base: 8983, rate: 0.24, over: 60900 },
-  { atLeast: 108938, lessThan: 136163, base: 20512, rate: 0.32, over: 108938 },
-  { atLeast: 136163, lessThan: 328350, base: 29224, rate: 0.35, over: 136163 },
-  { atLeast: 328350, lessThan: Infinity, base: 96489.63, rate: 0.37, over: 328350 }
+// Stub-verified paycheck constants. Phone, LTO, and GTL are not editable.
+var WEBAPP_PAY_LTO = 6.57;
+var WEBAPP_PAY_PHONE = 11.54;
+var WEBAPP_PAY_GTL = 0.14;
+// [annual wage at least, base tax, rate]. Last matching row wins.
+var WEBAPP_PAY_BRACKETS = [
+  [0, 0, 0],
+  [7500, 0, 0.1],
+  [19900, 1240, 0.12],
+  [57900, 5800, 0.22],
+  [113200, 17966, 0.24],
+  [209275, 41024, 0.32],
+  [263725, 58448, 0.35],
+  [648100, 192979.25, 0.37]
 ];
 
 function webappRound2(n) {
@@ -103,136 +93,135 @@ function webappIsHexId(value) {
 }
 
 function webappDefaultPaySettings() {
-  return {
-    hourlyRate: 26.5,
-    overtimeMultiplier: 1.5,
-    holidayMultiplier: 1,
-    // The sheet and the bound script do not store phone, LTO, or GTL.
-    // They start at zero until he types the amounts from a pay stub.
-    phone: 0,
-    lto: 0,
-    gtl: 0,
-    step2Checked: false,
-    otherIncomeAnnual: 0,
-    deductionsAnnual: 0,
-    creditsAnnual: 0,
-    extraWithholding: 0,
-    // Worksheet 1A line 1g for single, Step 2 not checked (2026).
-    withholdingAdjustment: 8600,
-    michiganRate: 0.0425,
-    // 2026 Michigan personal exemption. Default 1 (himself).
-    michiganExemptionAnnual: 5900,
-    michiganExemptions: 1,
-    socialSecurityRate: 0.062,
-    socialSecurityWageBase: 184500,
-    medicareRate: 0.0145,
-    additionalMedicareRate: 0.009,
-    additionalMedicareThreshold: 200000,
-    ytdSocialSecurityWages: 0,
-    ytdMedicareWages: 0
-  };
+  return { hourlyRate: 26.5 };
 }
 
 function webappNormalizePaySettings(raw) {
-  var d = webappDefaultPaySettings();
-  var src = raw && typeof raw === "object" ? raw : {};
-  var out = {};
-  Object.keys(d).forEach(function (key) {
-    if (key === "step2Checked") {
-      out[key] = src[key] === true || src[key] === "true";
-      return;
-    }
-    var n = webappNum(src[key]);
-    out[key] = n == null ? d[key] : n;
-  });
-  if (!(out.hourlyRate > 0) || out.hourlyRate > 500) out.hourlyRate = d.hourlyRate;
-  if (!(out.overtimeMultiplier > 0) || out.overtimeMultiplier > 5) out.overtimeMultiplier = d.overtimeMultiplier;
-  if (!(out.holidayMultiplier >= 0) || out.holidayMultiplier > 5) out.holidayMultiplier = d.holidayMultiplier;
-  if (out.michiganRate < 0 || out.michiganRate > 0.2) out.michiganRate = d.michiganRate;
-  if (out.michiganExemptions < 0 || out.michiganExemptions > 20) out.michiganExemptions = d.michiganExemptions;
-  if (out.michiganExemptionAnnual < 0) out.michiganExemptionAnnual = d.michiganExemptionAnnual;
-  if (out.withholdingAdjustment < 0) out.withholdingAdjustment = d.withholdingAdjustment;
-  ["phone", "lto", "gtl", "otherIncomeAnnual", "deductionsAnnual", "creditsAnnual", "extraWithholding", "ytdSocialSecurityWages", "ytdMedicareWages"].forEach(function (key) {
-    if (!isFinite(out[key])) out[key] = 0;
-  });
-  return out;
+  var rate = webappNum(raw && raw.hourlyRate);
+  if (!(rate > 0) || rate > 500) rate = 26.5;
+  return { hourlyRate: rate };
 }
 
-function webappFederalAnnualTax(adjustedAnnual, step2Checked) {
-  var table = step2Checked ? WEBAPP_FED_STEP2_SINGLE : WEBAPP_FED_STANDARD_SINGLE;
-  var wage = Math.max(0, adjustedAnnual);
-  var i;
-  for (i = 0; i < table.length; i++) {
-    var row = table[i];
-    if (wage >= row.atLeast && wage < row.lessThan) {
-      return row.base + (wage - row.over) * row.rate;
-    }
-  }
-  return 0;
+/** Round half up to cents, with a tiny bias so 1.005 does not fall short. */
+function webappPayRound(x) {
+  return Math.floor(Number(x) * 100 + 0.5 + 1e-9) / 100;
+}
+
+function webappPayHours(src, shortName, longName) {
+  var raw = src[shortName] != null ? src[shortName] : src[longName];
+  var n = webappNum(raw);
+  return n == null ? 0 : Math.max(0, n);
+}
+
+function webappPayMoney(src, shortName, longName) {
+  var raw = src[shortName] != null ? src[shortName] : src[longName];
+  var n = webappNum(raw);
+  return n == null ? 0 : n;
 }
 
 /**
- * mode "whole" = 26 periods (biweekly). mode "half" = 52 periods.
- * Half mode also halves phone, LTO, and GTL. Federal tax is the annual
- * Pub 15-T amount divided by the period count, so a half check with half
- * the hours uses 52 the way the request describes.
+ * Federal income tax on regular wages before the per-period divide.
+ * Annualize, subtract $8,600, then walk the bracket table. The last row
+ * whose floor is at or below the annual wage is the one that applies.
+ */
+function webappFitRaw(wages, periods) {
+  var annual = Math.max(0, wages * periods - 8600);
+  var tax = 0;
+  var i;
+  for (i = 0; i < WEBAPP_PAY_BRACKETS.length; i++) {
+    var row = WEBAPP_PAY_BRACKETS[i];
+    if (annual >= row[0]) tax = row[1] + row[2] * (annual - row[0]);
+  }
+  return tax / periods;
+}
+
+/**
+ * Paycheck from the stub-verified model.
+ * One week (mode "half") uses 52 federal periods and halves LTO, GTL, and
+ * the phone reimbursement. Hours are whatever was typed. Phone, LTO, and
+ * GTL amounts are fixed. Only the hourly rate comes from settings.
  */
 function webappPredictPaycheck(input, settings) {
   var cfg = webappNormalizePaySettings(settings);
   var src = input && typeof input === "object" ? input : {};
-  var mode = src.mode === "half" ? "half" : "whole";
-  var periods = mode === "half" ? 52 : 26;
-  var regular = Math.max(0, webappNum(src.regularHours) || 0);
-  var overtime = Math.max(0, webappNum(src.overtimeHours) || 0);
-  var holiday = Math.max(0, webappNum(src.holidayHours) || 0);
-  var gross = webappRound2(
-    regular * cfg.hourlyRate +
-    overtime * cfg.hourlyRate * cfg.overtimeMultiplier +
-    holiday * cfg.hourlyRate * cfg.holidayMultiplier
-  );
-  var annualWages = gross * periods;
-  var line1g = cfg.step2Checked ? 0 : cfg.withholdingAdjustment;
-  var adjustedAnnual = Math.max(0, annualWages + cfg.otherIncomeAnnual - cfg.deductionsAnnual - line1g);
-  var annualFederal = webappFederalAnnualTax(adjustedAnnual, cfg.step2Checked);
-  var tentative = annualFederal / periods;
-  var federal = webappRound2(Math.max(0, tentative - cfg.creditsAnnual / periods) + cfg.extraWithholding);
+  var oneWeek = src.oneWeek === true || src.oneWeek === "true" || src.mode === "half";
+  var part = oneWeek ? 0.5 : 1;
+  var rate = cfg.hourlyRate;
+  var reg = webappPayHours(src, "reg", "regularHours");
+  var ot = webappPayHours(src, "ot", "overtimeHours");
+  var holHours = webappPayHours(src, "hol", "holidayHours");
+  var ptoHours = webappPayHours(src, "pto", "ptoHours");
+  var inc = webappPayMoney(src, "inc", "incentive");
+  var bonus = webappPayMoney(src, "bonus", "bonus");
+  var otRateInput = webappNum(src.otRate);
+  var phoneOn = !(src.phone === false || src.phone === "false" || src.phone === 0);
 
-  var ssRoom = cfg.socialSecurityWageBase - cfg.ytdSocialSecurityWages;
-  var ssTaxable = Math.max(0, Math.min(gross, ssRoom));
-  var socialSecurity = webappRound2(ssTaxable * cfg.socialSecurityRate);
-  var medicare = webappRound2(gross * cfg.medicareRate);
-  var ytdAfter = cfg.ytdMedicareWages + gross;
-  var addBase = Math.max(0, ytdAfter - cfg.additionalMedicareThreshold) - Math.max(0, cfg.ytdMedicareWages - cfg.additionalMedicareThreshold);
-  var additionalMedicare = webappRound2(Math.max(0, addBase) * cfg.additionalMedicareRate);
-  var fica = webappRound2(socialSecurity + medicare + additionalMedicare);
-
-  var exemption = (cfg.michiganExemptionAnnual * cfg.michiganExemptions) / periods;
-  var michigan = webappRound2(Math.max(0, gross - exemption) * cfg.michiganRate);
-
-  var scale = mode === "half" ? 0.5 : 1;
-  var phone = webappRound2(cfg.phone * scale);
-  var lto = webappRound2(cfg.lto * scale);
-  var gtl = webappRound2(cfg.gtl * scale);
-  var net = webappRound2(gross - federal - fica - michigan - phone - lto - gtl);
+  var lto = WEBAPP_PAY_LTO * part;
+  var gtl = WEBAPP_PAY_GTL * part;
+  var regPay = webappPayRound(reg * rate);
+  var otRate = otRateInput > 0
+    ? otRateInput
+    : 1.5 * rate + (ot > 0 && inc > 0 ? (0.5 * inc) / (40 + ot) : 0);
+  var otPay = webappPayRound(ot * otRate);
+  var shift = webappPayRound(regPay * 0.1);
+  var shiftOt = webappPayRound(ot * rate * 0.15);
+  var holiday = webappPayRound(holHours * rate);
+  var pto = webappPayRound(ptoHours * rate);
+  var phone = phoneOn ? webappPayRound(WEBAPP_PAY_PHONE * part) : 0;
+  var gross = webappPayRound(regPay + otPay + shift + shiftOt + holiday + pto + lto + phone + inc + bonus);
+  var k401 = Math.floor((gross - phone) * 6 + 1e-9) / 100;
+  var match = webappPayRound((gross - phone) * 0.04);
+  var ss = webappPayRound((gross + gtl) * 0.062);
+  var med = webappPayRound((gross + gtl) * 0.0145);
+  var fedTaxable = webappPayRound(gross - k401 + gtl);
+  var sup = (inc + bonus) * 0.94;
+  var regW = fedTaxable - sup;
+  var periods = oneWeek ? 52 : 26;
+  var fit = webappPayRound(webappFitRaw(regW, periods) + sup * 0.22);
+  var mi = webappPayRound(webappPayRound(regW * 0.0425) + webappPayRound(sup * 0.0425));
+  var net = webappPayRound(gross - fit - ss - med - mi - lto - k401);
 
   return {
-    mode: mode,
+    mode: oneWeek ? "half" : "whole",
+    oneWeek: oneWeek,
     periods: periods,
-    hours: { regular: regular, overtime: overtime, holiday: holiday },
+    hourlyRate: rate,
+    phoneOn: phoneOn,
+    otRate: otRate,
+    hours: { regular: reg, overtime: ot, holiday: holHours, pto: ptoHours },
     gross: gross,
-    annualWages: webappRound2(annualWages),
-    adjustedAnnual: webappRound2(adjustedAnnual),
-    annualFederal: webappRound2(annualFederal),
-    federal: federal,
-    socialSecurity: socialSecurity,
-    medicare: medicare,
-    additionalMedicare: additionalMedicare,
-    fica: fica,
-    michigan: michigan,
-    phone: phone,
-    lto: lto,
-    gtl: gtl,
-    net: net
+    federal: fit,
+    fit: fit,
+    socialSecurity: ss,
+    ss: ss,
+    medicare: med,
+    med: med,
+    michigan: mi,
+    mi: mi,
+    k401: k401,
+    match: match,
+    taxes: webappPayRound(fit + ss + med + mi),
+    net: net,
+    earnings: {
+      regular: regPay,
+      overtime: otPay,
+      shift: shift,
+      shiftOt: shiftOt,
+      holiday: holiday,
+      pto: pto,
+      incentive: inc,
+      bonus: bonus,
+      lto: lto,
+      phone: phone
+    },
+    deductions: {
+      federal: fit,
+      socialSecurity: ss,
+      medicare: med,
+      michigan: mi,
+      lto: lto,
+      k401: k401
+    }
   };
 }
 
