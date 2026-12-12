@@ -34,7 +34,7 @@ In the sheet, choose **Functions → Apply Ignore type to all weeks**.
 
 That refreshes the Type dropdown (Account Transfer, Financing, Ignore) on every existing log tab, and adds `<>Ignore` to the spend and checking formulas. It does not delete rows, and it does not change B11:B13. Running it again does nothing further. New weekly tabs pick up the dropdown from `LOG_TYPE_CHOICES` when they are created, so this menu item is what updates the tabs you already have.
 
-You do need to run it. Until you do, an Ignore row still counts in **Spent this week** (B15) and in the checking "Other" and Discover lines (B67 and B69).
+You do need to run it. Until you do, an Ignore row still counts in **Spent this week** (B15) and in the checking "Other" and Discover lines (B67 and B69). Run it again if Summary or a weekly helper still sums the log only through row 200. The same function extends those J and K ranges to row 212. It still does not delete rows or change B11:B13.
 
 ## Deploy
 

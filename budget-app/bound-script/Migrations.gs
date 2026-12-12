@@ -10,6 +10,8 @@
  * - Spent formulas (B15) and the checking "other" / Discover formulas (B67, B69)
  *   so an Ignore row is not counted. Summary spend formulas get the same exclusion.
  * - Old July tabs whose B15 is still SUMIF of every positive amount.
+ * - Summary and per-week helpers that still sum the log only through row 200.
+ *   Those ranges become row 212, matching the log. B11:B13 are left alone.
  *
  * Ignore is excluded from spending, from savings (those formulas only match
  * Savings Transfer), and from checking reconciliation. It is not added to
@@ -31,6 +33,7 @@ function applyIgnoreTypeMigration() {
 function applyIgnoreTypeMigration_() {
   const ss = SpreadsheetApp.getActive();
   let formulas = 0;
+  let ranges = 0;
   let dropdowns = 0;
   let protectedSkipped = 0;
   ss.getSheets().forEach(sheet => {
@@ -50,6 +53,7 @@ function applyIgnoreTypeMigration_() {
           protectedSkipped++;
           return;
         }
+        if (budgetExtendLogRanges_(formula) !== formula) ranges++;
         sheet.getRange(row, col).setFormula(next);
         formulas++;
       });
@@ -61,15 +65,18 @@ function applyIgnoreTypeMigration_() {
   });
   const lines = [
     formulas
-      ? "Updated " + formulas + " formula(s) so Ignore is left out of spending and checking."
-      : "Spend and checking formulas already exclude Ignore.",
+      ? "Updated " + formulas + " formula(s)."
+      : "Formulas were already up to date.",
+    ranges
+      ? "Extended " + ranges + " log sum(s) from row 200 to row 212."
+      : "Log sums already run through row 212.",
     "Refreshed the Type dropdown on " + dropdowns + " log tab(s).",
     "Rows were not deleted. B11:B13 were not changed."
   ];
   if (protectedSkipped) {
     lines.push("Left " + protectedSkipped + " protected envelope formula(s) alone.");
   }
-  return { formulas: formulas, dropdowns: dropdowns, protectedSkipped: protectedSkipped, lines: lines };
+  return { formulas: formulas, ranges: ranges, dropdowns: dropdowns, protectedSkipped: protectedSkipped, lines: lines };
 }
 
 function budgetSheetNeedsFormulaPass_(sheet) {
@@ -80,8 +87,17 @@ function budgetIsLogSheet_(sheet) {
   return String(sheet.getRange("H3").getValue() || "").trim() === "Date";
 }
 
+function budgetExtendLogRanges_(formula) {
+  // $$ in the replacement is a literal $. $4 would otherwise look like a capture.
+  return String(formula || "")
+    .replace(/\$K\$4:\$K\$200(?!\d)/g, "$$K$$4:$$K$$212")
+    .replace(/\$J\$4:\$J\$200(?!\d)/g, "$$J$$4:$$J$$212")
+    .replace(/(^|[^$\d])K4:K200(?!\d)/g, "$1K4:K212")
+    .replace(/(^|[^$\d])J4:J200(?!\d)/g, "$1J4:J212");
+}
+
 function budgetPatchFormula_(formula) {
-  const text = String(formula || "");
+  const text = budgetExtendLogRanges_(formula);
   if (!text || text.charAt(0) !== "=") return text;
   if (text.indexOf('"<>Ignore"') !== -1) return text;
   const legacy = budgetUpgradeLegacySpendFormula_(text);

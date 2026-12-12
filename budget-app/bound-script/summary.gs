@@ -357,8 +357,8 @@ function summarySpendExclusions_(rangeExpr) {
 }
 
 function summaryAcrossFormula_(dateFilter, category) {
-  const typeRange = 'INDIRECT("\'"&s&"\'!$K$4:$K$200")';
-  const amountRange = 'INDIRECT("\'"&s&"\'!$J$4:$J$200")';
+  const typeRange = 'INDIRECT("\'"&s&"\'!$K$4:$K$212")';
+  const amountRange = 'INDIRECT("\'"&s&"\'!$J$4:$J$212")';
   const inner = category
     ? 'SUMIF(' + typeRange + ',"' + category + '",' + amountRange + ')'
     : 'SUMIFS(' + amountRange + ',' + amountRange + ',">0",' + summarySpendExclusions_(typeRange) + ')';
@@ -380,8 +380,8 @@ function summaryIncomeFormula_(dateFilter) {
 }
 
 function summaryWeekSpendFromA_(row) {
-  const amount = 'INDIRECT("\'"&A' + row + '&"\'!J4:J200")';
-  const type = 'INDIRECT("\'"&A' + row + '&"\'!K4:K200")';
+  const amount = 'INDIRECT("\'"&A' + row + '&"\'!J4:J212")';
+  const type = 'INDIRECT("\'"&A' + row + '&"\'!K4:K212")';
   return (
     '=IF(A' + row + '="","",IFERROR(SUMIFS(' + amount + ',' + amount + ',">0",' +
     summarySpendExclusions_(type) + '),0))'
@@ -391,7 +391,7 @@ function summaryWeekSpendFromA_(row) {
 function summaryWeekCatFromA_(row, category) {
   return (
     "=IF(A" + row + '="","",IFERROR(SUMIF(INDIRECT("\'"&A' + row +
-    '&"\'!K4:K200"),"' + category + '",INDIRECT("\'"&A' + row + '&"\'!J4:J200")),0))'
+    '&"\'!K4:K212"),"' + category + '",INDIRECT("\'"&A' + row + '&"\'!J4:J212")),0))'
   );
 }
 

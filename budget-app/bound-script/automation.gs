@@ -118,34 +118,44 @@ function importTxEmails() {
       const amountNum = parseFloat(tx.amount);
 
       if (txKind === "checkingBalance") {
-        withBudgetLock_(() => {
+        const wrote = withBudgetLock_(() => {
+          if (importMsgAlreadyLogged_(importLogSheet, msgId)) return false;
           writeCheckingSnapshot_(sheet, amountNum);
           appendImportLog_(importLogSheet, msgId, txKind, sheetName, amountNum, msg.getSubject());
           invalidateBudgetReadCache_();
+          return true;
         });
-        Logger.log("Updated checking snapshot on " + sheetName + " " + SNAPSHOT_CHECKING_CELL);
         processedMsgIds.add(String(msgId));
+        if (wrote) Logger.log("Updated checking snapshot on " + sheetName + " " + SNAPSHOT_CHECKING_CELL);
+        else Logger.log("Skipping duplicate checking snapshot for " + msgId);
       } else if (txKind === "depositPosted") {
         // Full paycheck on C21 of both weeks in the pair; F21–F25 split it for display.
         const pairNames = getPayPairSheetNames_(sheetName);
         const written = withBudgetLock_(() => {
+          if (importMsgAlreadyLogged_(importLogSheet, msgId)) return { duplicate: true, names: [] };
           const names = addActualIncomeToSheets_(ss, pairNames, amountNum);
           if (names.length) {
             appendImportLog_(importLogSheet, msgId, txKind, names.join(" | "), amountNum, msg.getSubject());
             invalidateBudgetReadCache_();
           }
-          return names;
+          return { duplicate: false, names: names };
         });
-        if (written.length === 0) {
+        if (written.duplicate) {
+          processedMsgIds.add(String(msgId));
+          Logger.log("Skipping duplicate deposit for " + msgId);
+          return;
+        }
+        if (written.names.length === 0) {
           Logger.log("Deposit matched " + sheetName + " but neither pair sheet exists.");
           hadError = true;
           return;
         }
-        Logger.log("Updated actual income by +" + amountNum + " in " + written.join(" | "));
+        Logger.log("Updated actual income by +" + amountNum + " in " + written.names.join(" | "));
         processedMsgIds.add(String(msgId));
       } else {
         // Real date, not an MM/dd string, so the web app and the week formulas can read it.
         const destRow = withBudgetLock_(() => {
+          if (importMsgAlreadyLogged_(importLogSheet, msgId)) return "duplicate";
           const row = getNextLogRow(sheet);
           if (!row) return null;
           sheet
@@ -164,6 +174,11 @@ function importTxEmails() {
           return row;
         });
 
+        if (destRow === "duplicate") {
+          processedMsgIds.add(String(msgId));
+          Logger.log("Skipping duplicate purchase for " + msgId);
+          return;
+        }
         if (!destRow) {
           Logger.log("Log is full on " + sheetName + " (rows " + LOG_FIRST_ROW + "–" + LOG_LAST_ROW + ").");
           hadError = true;

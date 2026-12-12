@@ -318,6 +318,19 @@ function loadProcessedMsgIdSet_(logSheet) {
   return new Set(ids.filter(Boolean).map(String));
 }
 
+/** Sheet check used inside the import lock. The in-memory set can be stale across runs. */
+function importMsgAlreadyLogged_(logSheet, msgId) {
+  const id = String(msgId || "");
+  if (!id || !logSheet) return false;
+  const lastRow = logSheet.getLastRow();
+  if (lastRow < 2) return false;
+  const ids = logSheet.getRange(2, 1, lastRow - 1, 1).getValues();
+  for (let i = 0; i < ids.length; i++) {
+    if (String(ids[i][0] || "") === id) return true;
+  }
+  return false;
+}
+
 function appendImportLog_(logSheet, msgId, txKind, sheetName, amountNum, subject) {
   logSheet.appendRow([
     String(msgId),

@@ -1769,12 +1769,16 @@ function webappApplyPlanToModel(model, plan) {
     };
     lock(true);
     api("webappSaveMove", body).then(function (packet) {
-      if (packet.stale) return;
-      var res = packet.result;
-      afterWrite(res.home);
       lock(false);
+      var res = packet.result || {};
       var amount = document.getElementById("move-amount");
       if (amount) amount.value = "";
+      if (packet.stale) {
+        if (res.message) toast(res.message);
+        refresh(false);
+        return;
+      }
+      afterWrite(res.home);
       paintNav();
       toast(res.message);
     }).catch(fail);
@@ -1787,10 +1791,14 @@ function webappApplyPlanToModel(model, plan) {
       amount: document.getElementById("income-amount").value,
       date: document.getElementById("income-date").value
     }).then(function (packet) {
-      if (packet.stale) return;
-      var res = packet.result;
-      afterWrite(res.home);
       lock(false);
+      var res = packet.result || {};
+      if (packet.stale) {
+        if (res.message) toast(res.message);
+        refresh(false);
+        return;
+      }
+      afterWrite(res.home);
       render();
       toast(res.message);
     }).catch(fail);

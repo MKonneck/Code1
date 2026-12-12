@@ -199,7 +199,8 @@ function updatePayPeriodBanner_(sheet) {
 
 function clearWeeklyTransactions_(sheet) {
   const lastRow = Math.max(sheet.getLastRow(), 4);
-  const log = sheet.getRange(4, LOG_START_COL, lastRow - 3, LOG_NUM_COLS);
+  // H–N. LOG_NUM_COLS stops at M; column N is the savings-goal For tag.
+  const log = sheet.getRange(4, LOG_START_COL, lastRow - 3, LOG_NUM_COLS + 1);
   log.clearContent();
   log.setBackground(null);
 }
@@ -208,6 +209,10 @@ function clearAccountSnapshots_(sheet) {
   const range = sheet.getRange("B4:B7");
   range.clearContent();
   range.setNumberFormat("$#,##0.00");
+  // B62 is a typed start-balance override. A cloned week must not keep the template's.
+  const override = sheet.getRange("B62");
+  override.clearContent();
+  override.setNumberFormat("$#,##0.00");
 }
 
 function allTimeSavingsTransfersFormula_() {
@@ -217,8 +222,8 @@ function allTimeSavingsTransfersFormula_() {
     "_raw,FILTER(Weeks!$C$2:$C$200,(Weeks!$A$2:$A$200<>\"\")*(Weeks!$A$2:$A$200<=_cutoff))," +
     "_sheets,TOCOL(_raw,1)," +
     "SUM(BYROW(_sheets,LAMBDA(s,IFERROR(SUMIF(" +
-    "INDIRECT(\"'\"&s&\"'!$K$4:$K$200\"),\"Savings Transfer\"," +
-    "INDIRECT(\"'\"&s&\"'!$J$4:$J$200\")),0))))),0)"
+    "INDIRECT(\"'\"&s&\"'!$K$4:$K$212\"),\"Savings Transfer\"," +
+    "INDIRECT(\"'\"&s&\"'!$J$4:$J$212\")),0))))),0)"
   );
 }
 

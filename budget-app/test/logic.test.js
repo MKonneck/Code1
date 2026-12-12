@@ -358,6 +358,19 @@ test("formula migration excludes Ignore and can run twice", () => {
   assert.equal(mig.budgetPatchFormula_(envelope), envelope);
   const saved = '=SUMIF($K$4:$K$212,"Account Transfer",$J$4:$J$212)';
   assert.equal(mig.budgetPatchFormula_(saved), saved);
+  const summary = '=SUMIFS(INDIRECT("\'"&s&"\'!$J$4:$J$200"),INDIRECT("\'"&s&"\'!$J$4:$J$200"),">0",INDIRECT("\'"&s&"\'!$K$4:$K$200"),"<>Account Transfer",INDIRECT("\'"&s&"\'!$K$4:$K$200"),"<>Ignore")';
+  const extended = mig.budgetPatchFormula_(summary);
+  assert.ok(extended.includes("$J$4:$J$212"));
+  assert.ok(extended.includes("$K$4:$K$212"));
+  assert.equal(extended.includes("200"), false);
+  assert.equal(mig.budgetPatchFormula_(extended), extended);
+  const relative = '=SUMIF(INDIRECT("\'"&A15&"\'!K4:K200"),"Living Life",INDIRECT("\'"&A15&"\'!J4:J200"))';
+  const relativeNext = mig.budgetPatchFormula_(relative);
+  assert.ok(relativeNext.includes("K4:K212"));
+  assert.ok(relativeNext.includes("J4:J212"));
+  assert.equal(relativeNext.includes("200"), false);
+  const weeks = '=FILTER(Weeks!$C$2:$C$200,Weeks!$A$2:$A$200<=TODAY())';
+  assert.equal(mig.budgetPatchFormula_(weeks), weeks);
 });
 
 test("type list keeps Account Transfer, Financing, and Ignore", () => {
