@@ -577,7 +577,19 @@ function webappTrend(model, currentName) {
   var i;
   for (i = start; i <= index; i++) {
     var week = model.weeks[i];
-    if (!model.tabs[week.name]) continue;
+    if (!model.tabs[week.name]) {
+      var spentOnly = model.spentBySheet && model.spentBySheet[week.name];
+      if (spentOnly == null) continue;
+      points.push({
+        name: week.name,
+        label: webappShortLabel(week.name),
+        spent: spentOnly,
+        livingLife: 0,
+        stuff: 0,
+        essentials: 0
+      });
+      continue;
+    }
     var logs = webappTabLogs(model, week.name);
     var buckets = webappSpendBuckets(logs);
     points.push({
@@ -722,7 +734,10 @@ function webappBuildHome(model, todayIso) {
     sort: webappUncategorized(model),
     purchases: webappPurchases(model),
     weeks: (model.weeks || []).map(function (w) {
-      return { name: w.name, start: w.start, end: w.end, hasTab: !!(model.tabs && model.tabs[w.name]) };
+      var hasTab = model.sheetNames
+        ? !!model.sheetNames[w.name]
+        : !!(model.tabs && model.tabs[w.name]);
+      return { name: w.name, start: w.start, end: w.end, hasTab: hasTab };
     })
   };
 }

@@ -38,6 +38,8 @@ You do need to run it. Until you do, an Ignore row still counts in **Spent this 
 
 ## Deploy
 
+The first screen reads the current pay period, the savings totals, and the last few weeks' spent numbers. Older purchases load after that, on the Sort and All tabs. A saved copy of that screen is reused until you edit the sheet or save from the phone.
+
 Editing the script does not update the phone page until you publish a new version.
 
 1. **Deploy → Manage deployments**.

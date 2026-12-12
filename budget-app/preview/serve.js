@@ -42,6 +42,7 @@ function page() {
 
 const allowed = {
   webappGetHome: true,
+  webappGetHistory: true,
   webappSaveMove: true,
   webappSaveIncome: true,
   webappAssign: true,

@@ -119,7 +119,7 @@ test("plans never touch B11:B13 and never delete rows", () => {
 
 test("sheet fixture: week lookup, C21, subscriptions, and spend rules", { skip: !fixture }, () => {
   const ctx = fresh();
-  const home = ctx.webappGetHome();
+  const home = ctx.webappGetHome({ full: true });
   assert.equal(home.current.name, "Nov 27 - 2");
   assert.equal(home.current.start, "2026-12-07");
   assert.equal(home.current.end, "2026-12-13");
@@ -289,6 +289,26 @@ test("sheet fixture: writes land in the log and C21, and B11 stays a formula", {
   const freshHome = ctx.webappGetHome();
   assert.equal(freshHome.sort.some((row) => row.sheet === "Nov 27 - 2" && row.row === ignoreTarget.row), false);
   assert.equal(freshHome.purchases.some((row) => row.type === "Ignore" && row.row === ignoreTarget.row), true);
+});
+
+test("dashboard load reads the current pair and leaves history for later", { skip: !fixture }, () => {
+  const ctx = fresh();
+  const home = ctx.webappGetHome();
+  assert.equal(home.partial, true);
+  assert.equal(home.historyPending, true);
+  assert.equal(home.current.name, "Nov 27 - 2");
+  assert.equal(home.period.paycheck, 2042.51);
+  assert.ok(home.loadedSheets.indexOf("Nov 27 - 1") >= 0);
+  assert.ok(home.loadedSheets.indexOf("Nov 27 - 2") >= 0);
+  assert.equal(home.loadedSheets.indexOf("2 - July"), -1);
+  assert.equal(home.purchases.some((row) => row.sheet === "2 - July"), false);
+  assert.ok(home.weeks.some((week) => week.name === "Aug 7 - 1" && week.hasTab));
+  assert.ok(home.sort.some((row) => row.sheet === "Nov 27 - 2"));
+  assert.ok(home.trend.length >= 2);
+  const history = ctx.webappGetHistory();
+  assert.ok(history.purchases.some((row) => row.sheet === "2 - July"));
+  assert.equal(history.purchases.some((row) => row.type === "Uncategorized"), false);
+  assert.ok(history.sort.length >= home.sort.length);
 });
 
 test("sheet fixture: money flow uses the same weeks as the tab formulas", { skip: !fixture }, () => {
