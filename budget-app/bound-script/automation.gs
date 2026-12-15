@@ -59,7 +59,7 @@ function importTxEmails() {
       let tx = null;
       let txKind = null;
 
-      tx = parseDiscover(htmlBody);
+      tx = parseDiscover(htmlBody) || parseDiscover(plainBody);
       if (tx) txKind = "card";
 
       if (!tx) {
@@ -208,4 +208,182 @@ function importTxEmails() {
   refreshCardReconcilePanels_(ss);
   ensureBudgetAutomationTriggers_();
   Logger.log("===== IMPORT RUN FINISHED =====");
+}
+
+/**
+ * One-time recovery for Discover alerts labeled Transactions-Error since 2026-12-11.
+ * Run from the Apps Script editor. Does not delete rows and does not touch B11:B13.
+ * Skips a message when its id is already in ImportLog or the weekly log, and when
+ * the same date + amount + merchant is already on a weekly tab.
+ */
+function reimportFailedDiscover() {
+  const ss = SpreadsheetApp.getActive();
+  const weeksSheet = ss.getSheetByName(WEEKS_SHEET);
+  if (!weeksSheet || weeksSheet.getLastRow() < 2) {
+    throw new Error("Weeks sheet is missing.");
+  }
+  const weekData = weeksSheet.getRange(2, 1, weeksSheet.getLastRow() - 1, 3).getValues();
+  const importLogSheet = getOrCreateImportLogSheet_(ss);
+  const known = collectLoggedPurchaseKeys_(ss);
+  const errorLabel = GmailApp.getUserLabelByName(ERROR_LABEL);
+  const processedLabel = GmailApp.getUserLabelByName(PROCESSED_LABEL) || GmailApp.createLabel(PROCESSED_LABEL);
+  if (!errorLabel) {
+    Logger.log("No " + ERROR_LABEL + " label.");
+    return { imported: 0, already: 0, failed: 0 };
+  }
+
+  const cutoff = new Date(2026, 11, 11, 0, 0, 0);
+  const threads = GmailApp.search(
+    'label:"' + ERROR_LABEL + '" from:capitalone@notification.capitalone.com after:2026/12/10'
+  );
+  let imported = 0;
+  let already = 0;
+  let failed = 0;
+
+  threads.forEach(thread => {
+    let targeted = 0;
+    let unresolved = 0;
+    thread.getMessages().forEach(msg => {
+      if (!isCapitalOneDiscoverAlert_(msg)) return;
+      const when = msg.getDate();
+      if (!(when instanceof Date) || when < cutoff) return;
+      targeted++;
+      const outcome = reimportOneDiscover_(ss, weekData, importLogSheet, known, msg);
+      if (outcome === "imported") imported++;
+      else if (outcome === "already") already++;
+      else {
+        failed++;
+        unresolved++;
+      }
+    });
+    if (targeted && unresolved === 0) {
+      thread.removeLabel(errorLabel);
+      thread.addLabel(processedLabel);
+    }
+  });
+
+  const summary = "Discover reimport: " + imported + " added, " + already + " already logged, " + failed + " still failed.";
+  Logger.log(summary);
+  try { SpreadsheetApp.getUi().alert(summary); } catch (err) {}
+  return { imported: imported, already: already, failed: failed };
+}
+
+function isCapitalOneDiscoverAlert_(msg) {
+  return String(msg.getFrom() || "").toLowerCase().indexOf("capitalone@notification.capitalone.com") !== -1;
+}
+
+function reimportOneDiscover_(ss, weekData, importLogSheet, known, msg) {
+  const msgId = String(msg.getId() || "");
+  const tx = parseDiscover(safeGetBody(msg)) || parseDiscover(safeGetPlainBody(msg));
+  if (!tx || !msgId) return "failed";
+  if (known.ids.has(msgId)) return "already";
+
+  const amountNum = parseFloat(tx.amount);
+  if (!isFinite(amountNum)) return "failed";
+  if (purchaseAlreadyOnLog_(known.charges, tx.date, amountNum, tx.merchant)) {
+    noteDiscoverAlreadyLogged_(importLogSheet, known, msg, amountNum);
+    return "already";
+  }
+
+  const sheetName = findSheetForDate(weekData, tx.date);
+  const sheet = sheetName ? ss.getSheetByName(sheetName) : null;
+  if (!sheet) return "failed";
+
+  const wrote = withBudgetLock_(() => {
+    if (importMsgAlreadyLogged_(importLogSheet, msgId)) return "already";
+    const row = getNextLogRow(sheet);
+    if (!row) return "full";
+    sheet.getRange(row, LOG_START_COL, 1, LOG_NUM_COLS).setValues([[
+      tx.date,
+      tx.merchant,
+      amountNum,
+      "Uncategorized",
+      msgId,
+      originFromTxKind_("card")
+    ]]);
+    sheet.getRange(row, LOG_START_COL).setNumberFormat("MM/dd");
+    appendImportLog_(importLogSheet, msgId, "card", sheetName, amountNum, msg.getSubject());
+    invalidateBudgetReadCache_();
+    return "imported";
+  });
+  if (wrote === "imported") {
+    known.ids.add(msgId);
+    purchaseKeysForLogRow_(tx.date, amountNum, tx.merchant).forEach(key => known.charges.add(key));
+  } else if (wrote === "already") {
+    known.ids.add(msgId);
+  }
+  return wrote === "imported" || wrote === "already" ? wrote : "failed";
+}
+
+function noteDiscoverAlreadyLogged_(importLogSheet, known, msg, amountNum) {
+  const msgId = String(msg.getId() || "");
+  withBudgetLock_(() => {
+    if (importMsgAlreadyLogged_(importLogSheet, msgId)) return;
+    appendImportLog_(importLogSheet, msgId, "card", "", amountNum, msg.getSubject());
+  });
+  known.ids.add(msgId);
+}
+
+function collectLoggedPurchaseKeys_(ss) {
+  const ids = new Set();
+  const charges = new Set();
+  const logSheet = ss.getSheetByName(IMPORT_LOG_SHEET);
+  if (logSheet && logSheet.getLastRow() >= 2) {
+    logSheet.getRange(2, 1, logSheet.getLastRow() - 1, 1).getValues().forEach(row => {
+      const id = String(row[0] || "").trim();
+      if (id) ids.add(id);
+    });
+  }
+  getExistingWeekSheetNames_(ss).forEach(name => {
+    const sheet = ss.getSheetByName(name);
+    if (!sheet) return;
+    const values = sheet.getRange(
+      LOG_FIRST_ROW,
+      LOG_START_COL,
+      LOG_LAST_ROW - LOG_FIRST_ROW + 1,
+      LOG_NUM_COLS
+    ).getValues();
+    values.forEach(row => {
+      const msgId = String(row[4] || "").trim();
+      if (msgId) ids.add(msgId);
+      purchaseKeysForLogRow_(row[0], row[2], row[1]).forEach(key => charges.add(key));
+    });
+  });
+  return { ids: ids, charges: charges };
+}
+
+function purchaseKeysForLogRow_(date, amount, merchant) {
+  const parts = logDateParts_(date);
+  if (!parts) return [];
+  const cents = Math.round((Number(String(amount == null ? "" : amount).replace(/[$,]/g, "")) || 0) * 100);
+  const name = String(merchant || "").trim().toLowerCase();
+  const md = (parts.m < 10 ? "0" : "") + parts.m + "-" + (parts.d < 10 ? "0" : "") + parts.d;
+  const keys = [];
+  if (parts.y) keys.push(parts.y + "-" + md + "|" + cents + "|" + name);
+  else keys.push(md + "|" + cents + "|" + name);
+  return keys;
+}
+
+function purchaseAlreadyOnLog_(charges, date, amount, merchant) {
+  const parts = logDateParts_(date);
+  if (!parts) return false;
+  const cents = Math.round((Number(amount) || 0) * 100);
+  const name = String(merchant || "").trim().toLowerCase();
+  const md = (parts.m < 10 ? "0" : "") + parts.m + "-" + (parts.d < 10 ? "0" : "") + parts.d;
+  if (parts.y && charges.has(parts.y + "-" + md + "|" + cents + "|" + name)) return true;
+  return charges.has(md + "|" + cents + "|" + name);
+}
+
+function logDateParts_(value) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return { y: value.getFullYear(), m: value.getMonth() + 1, d: value.getDate() };
+  }
+  const text = String(value || "").trim();
+  let match = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) return { y: Number(match[1]), m: Number(match[2]), d: Number(match[3]) };
+  match = text.match(/^(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?$/);
+  if (!match) return null;
+  let year = match[3] == null ? null : Number(match[3]);
+  if (year != null && year < 100) year += 2000;
+  return { y: year, m: Number(match[1]), d: Number(match[2]) };
 }

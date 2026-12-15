@@ -47,21 +47,55 @@ function safeGetPlainBody(msg) {
 
 // ===================== PARSERS =====================
 
-// Discover alert HTML parser
+/**
+ * Discover / Capital One card alert.
+ * Older mail is HTML with Merchant / Date / Amount labels.
+ * Current mail is a sentence: "on Dec. 15, 2026, at VISIBLE, a pending
+ * authorization or purchase in the amount of $35.00". That wording is the
+ * charge itself, not a skippable pending hold.
+ */
 function parseDiscover(body) {
   if (!body) return null;
 
   const merchantMatch = body.match(/Merchant:\s*([^<]+)</i);
   const dateMatch = body.match(/Date:\s*([^<]+)</i);
   const amountMatch = body.match(/Amount:\s*\$?([\d,]+\.\d{2})/i);
+  if (merchantMatch && dateMatch && amountMatch) {
+    const date = parseDiscoverDate_(dateMatch[1]);
+    if (!date) return null;
+    return {
+      merchant: merchantMatch[1].trim(),
+      date: date,
+      amount: amountMatch[1].replace(/,/g, "").trim()
+    };
+  }
 
-  if (!merchantMatch || !dateMatch || !amountMatch) return null;
-
+  const plain = stripHtml_(body);
+  const modern = plain.match(/on\s+([A-Za-z]+\.?\s+\d{1,2},\s+\d{4})\s*,\s*at\s+([^,\n]+?)\s*,\s*a\s+(?:pending authorization or purchase|purchase|authorization)\s+in the amount of\s+\$?\s*([\d,]+\.\d{2})/i);
+  if (!modern) return null;
+  const date = parseDiscoverDate_(modern[1]);
+  if (!date) return null;
   return {
-    merchant: merchantMatch[1].trim(),
-    date: new Date(dateMatch[1].trim()),
-    amount: amountMatch[1].replace(",", "").trim()
+    merchant: modern[2].trim(),
+    date: date,
+    amount: modern[3].replace(/,/g, "").trim()
   };
+}
+
+function parseDiscoverDate_(text) {
+  const months = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+  };
+  const match = String(text || "").trim().match(/([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})/);
+  if (!match) return null;
+  const month = months[match[1].slice(0, 3).toLowerCase()];
+  if (month == null) return null;
+  const day = Number(match[2]);
+  const year = Number(match[3]);
+  if (!day || day > 31) return null;
+  // Noon keeps the calendar day stable when the script host is on UTC.
+  return new Date(year, month, day, 12, 0, 0);
 }
 
 function stripHtml_(html) {
