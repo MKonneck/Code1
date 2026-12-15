@@ -26,12 +26,18 @@ var WEBAPP_COL_FOR = 14;
 var WEBAPP_INCOME_ROW = 21;
 var WEBAPP_INCOME_COL = 3;
 
+// Ignore is left out of every total, including checking reconciliation.
+// A duplicate or a non-event should not reduce expected checking (B67),
+// should not come back in as a Discover charge (B69), and should not
+// land in Saved + transfers (B68). Category SUMIFs only match their own
+// name, so Ignore never joins Living Life, Stuff I Want, Essentials, or a goal.
 var WEBAPP_SPEND_EXCLUDED = {
   "CD Transfer": true,
   "Savings Transfer": true,
   "Credit Card Payment": true,
   "Financing": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 var WEBAPP_OTHER_FLOW_EXCLUDED = {
@@ -41,14 +47,16 @@ var WEBAPP_OTHER_FLOW_EXCLUDED = {
   "Savings Transfer": true,
   "CD Transfer": true,
   "Credit Card Payment": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 var WEBAPP_DISCOVER_EXCLUDED = {
   "Savings Transfer": true,
   "CD Transfer": true,
   "Credit Card Payment": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 // Stub-verified paycheck constants. Phone, LTO, and GTL are not editable.
@@ -533,8 +541,10 @@ function webappAllSavingsTransfers(model) {
 
 function webappGoalRollup(model) {
   var items = (model.goals || []).map(function (goal) {
-    var saved = goal.saved == null ? webappSavedForGoal(model, goal.name) : webappRound2(goal.saved);
     var target = webappNum(goal.target);
+    var saved = goal.saved == null ? webappSavedForGoal(model, goal.name) : webappRound2(goal.saved);
+    // The Savings Goals tab caps Saved at the target. Match that when we add it up ourselves.
+    if (goal.saved == null && target > 0) saved = webappRound2(Math.min(target, saved));
     var remaining = target == null ? null : webappRound2(Math.max(0, target - saved));
     var pct = target ? saved / target : null;
     return {
@@ -569,7 +579,19 @@ function webappTrend(model, currentName) {
   var i;
   for (i = start; i <= index; i++) {
     var week = model.weeks[i];
-    if (!model.tabs[week.name]) continue;
+    if (!model.tabs[week.name]) {
+      var spentOnly = model.spentBySheet && model.spentBySheet[week.name];
+      if (spentOnly == null) continue;
+      points.push({
+        name: week.name,
+        label: webappShortLabel(week.name),
+        spent: spentOnly,
+        livingLife: 0,
+        stuff: 0,
+        essentials: 0
+      });
+      continue;
+    }
     var logs = webappTabLogs(model, week.name);
     var buckets = webappSpendBuckets(logs);
     points.push({
@@ -714,7 +736,10 @@ function webappBuildHome(model, todayIso) {
     sort: webappUncategorized(model),
     purchases: webappPurchases(model),
     weeks: (model.weeks || []).map(function (w) {
-      return { name: w.name, start: w.start, end: w.end, hasTab: !!(model.tabs && model.tabs[w.name]) };
+      var hasTab = model.sheetNames
+        ? !!model.sheetNames[w.name]
+        : !!(model.tabs && model.tabs[w.name]);
+      return { name: w.name, start: w.start, end: w.end, hasTab: hasTab };
     })
   };
 }
@@ -940,6 +965,7 @@ function webappPlanAssign(model, request) {
     "Account Transfer": true,
     Financing: true,
     "Credit Card Payment": true,
+    Ignore: true,
     Uncategorized: true
   };
   if (!allowed[type]) throw new Error("Pick a type.");
@@ -1000,7 +1026,8 @@ function webappApplyPlanToModel(model, plan) {
     predict: { mode: "whole", regular: 80, overtime: 8, holiday: 0, pto: 0, incentive: 0, bonus: 0, otRate: "", phone: true, hourlyRate: "" },
     incomePrefill: null,
     undo: null,
-    charts: []
+    charts: [],
+    appliedSerial: 0
   };
   var toastTimer = null;
 
@@ -1038,7 +1065,7 @@ function webappApplyPlanToModel(model, plan) {
     return Number(n) < 0 ? "num neg" : "num";
   }
 
-  function api(name, arg) {
+  function invoke(name, arg) {
     if (window.WEBAPP_PREVIEW) {
       return fetch("/api", {
         method: "POST",
@@ -1061,19 +1088,111 @@ function webappApplyPlanToModel(model, plan) {
     });
   }
 
+  function delay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  // Reads retry twice. Writes do not: a retry could add the same move twice.
+  // A slower response that started earlier is ignored so it cannot overwrite a newer save.
+  function api(name, arg) {
+    state.callSerial = (state.callSerial || 0) + 1;
+    return attemptCall(name, arg, state.callSerial, 1);
+  }
+
+  function attemptCall(name, arg, serial, n) {
+    return invoke(name, arg).then(function (result) {
+      var stale = serial < state.appliedSerial;
+      if (!stale) state.appliedSerial = serial;
+      return { result: result, stale: stale };
+    }).catch(function (err) {
+      if (name === "webappGetHome" && n < 3) {
+        var screen = document.getElementById("screen");
+        if (screen && /Loading|Trying again/.test(screen.textContent || "")) {
+          screen.innerHTML = '<div class="card"><div class="label">Trying again</div></div>';
+        }
+        return delay(400 * n).then(function () { return attemptCall(name, arg, serial, n + 1); });
+      }
+      throw err;
+    });
+  }
+
   function boot() {
     var hash = (location.hash || "").replace("#", "");
     if (SCREENS.indexOf(hash) >= 0) state.screen = hash;
     renderShell();
     document.getElementById("screen").innerHTML = '<div class="card"><div class="label">Loading your week</div></div>';
-    api("webappGetHome").then(function (home) {
-      state.home = home;
+    api("webappGetHome", { scope: "now" }).then(function (packet) {
+      if (packet.stale) return;
+      applyHome(packet.result);
       state.error = "";
       render();
+      loadHistory(false);
     }).catch(function (err) {
       state.error = err.message;
       render();
     });
+  }
+
+  function invokeWithRetry(name, arg, n) {
+    return invoke(name, arg).catch(function (err) {
+      if ((n || 1) < 3) return delay(400 * (n || 1)).then(function () { return invokeWithRetry(name, arg, (n || 1) + 1); });
+      throw err;
+    });
+  }
+
+  function byRecent(a, b) {
+    if (a.date !== b.date) return a.date < b.date ? 1 : -1;
+    return (b.row || 0) - (a.row || 0);
+  }
+
+  function replaceForSheets(existing, incoming, sheets) {
+    var keep = {};
+    (sheets || []).forEach(function (name) { keep[name] = true; });
+    return (existing || []).filter(function (row) { return !keep[row.sheet]; }).concat(incoming || []).sort(byRecent);
+  }
+
+  function applyHome(home) {
+    if (!home) return;
+    if (home.partial && state.historyLoaded && state.home) {
+      home.purchases = replaceForSheets(state.home.purchases, home.purchases, home.loadedSheets);
+      home.sort = replaceForSheets(state.home.sort, home.sort, home.loadedSheets);
+      home.historyPending = false;
+    }
+    state.home = home;
+    if (!home.partial) state.historyLoaded = true;
+  }
+
+  function cancelHistory() {
+    state.historyToken = (state.historyToken || 0) + 1;
+    state.historyFlight = false;
+  }
+
+  function loadHistory(force) {
+    if (state.historyLoaded && !force) return;
+    if (state.historyFlight && !force) return;
+    state.historyFlight = true;
+    var token = (state.historyToken = (state.historyToken || 0) + 1);
+    invokeWithRetry("webappGetHistory", force ? { fresh: true } : {}).then(function (history) {
+      if (token !== state.historyToken) return;
+      state.historyFlight = false;
+      if (!state.home || !history) return;
+      state.home.purchases = history.purchases || [];
+      state.home.sort = history.sort || [];
+      state.home.historyPending = false;
+      state.home.partial = false;
+      state.historyLoaded = true;
+      paintNav();
+      if (state.screen === "sort" || state.screen === "all") render();
+    }).catch(function () {
+      if (token === state.historyToken) state.historyFlight = false;
+    });
+  }
+
+  function afterWrite(home) {
+    var hadHistory = !!state.historyLoaded;
+    cancelHistory();
+    applyHome(home);
+    if (!hadHistory) loadHistory(true);
   }
 
   function renderShell() {
@@ -1100,16 +1219,32 @@ function webappApplyPlanToModel(model, plan) {
   }
 
   function refresh(spin) {
+    if (state.busy) return;
     if (spin) state.busy = true;
-    return api("webappGetHome").then(function (home) {
-      state.home = home;
-      state.error = "";
+    var btn = document.getElementById("refresh");
+    if (btn && spin) {
+      btn.disabled = true;
+      btn.textContent = "Loading";
+    }
+    cancelHistory();
+    return api("webappGetHome", { fresh: true, scope: "now" }).then(function (packet) {
       state.busy = false;
+      if (packet.stale) return;
+      state.historyLoaded = false;
+      applyHome(packet.result);
+      state.error = "";
       render();
+      loadHistory(true);
     }).catch(function (err) {
       state.busy = false;
       state.error = err.message;
       render();
+    }).then(function () {
+      var again = document.getElementById("refresh");
+      if (again) {
+        again.disabled = false;
+        again.textContent = "Refresh";
+      }
     });
   }
 
@@ -1404,11 +1539,16 @@ function webappApplyPlanToModel(model, plan) {
       payLine("401K 6%", take.k401);
   }
 
+  function historyNote(home) {
+    if (!home.historyPending) return "";
+    return '<p class="hint">Loading older purchases…</p>';
+  }
+
   function renderSort(home) {
     if (!home.sort.length) {
-      return '<h1>Sort</h1><section class="card hero"><div class="num">All sorted</div><p class="hint">Nothing is sitting in Uncategorized.</p></section>';
+      return '<h1>Sort</h1>' + historyNote(home) + '<section class="card hero"><div class="num">' + (home.historyPending ? "Checking the rest" : "All sorted") + '</div><p class="hint">' + (home.historyPending ? "Nothing uncategorized in this pay period." : "Nothing is sitting in Uncategorized.") + "</p></section>";
     }
-    return '<h1>Sort</h1>' + home.sort.map(function (item) {
+    return '<h1>Sort</h1><p class="hint">Ignore leaves the purchase out of spending, savings, and the checking balance. Use it for a duplicate or anything that is not real money movement.</p>' + historyNote(home) + home.sort.map(function (item) {
       var key = esc(item.sheet) + "-" + item.row;
       return '<article class="card" id="sort-' + key + '"><div class="sort-top"><div><div class="merchant">' + esc(item.merchant) + "</div>" +
         '<div class="meta">' + esc(pretty(item.date)) + " · " + esc(item.sheet) + (item.from ? " · " + esc(item.from) : "") + "</div></div>" +
@@ -1423,7 +1563,7 @@ function webappApplyPlanToModel(model, plan) {
   }
 
   function moreTypes(item) {
-    var types = ["Credit Card Payment", "Account Transfer", "CD Transfer", "Financing"];
+    var types = ["Credit Card Payment", "Account Transfer", "CD Transfer", "Financing", "Ignore"];
     return '<div class="chips" style="margin-top:10px">' + types.map(function (type) {
       return '<button type="button" class="chip" data-assign="' + esc(type) + '" data-sheet="' + esc(item.sheet) + '" data-row="' + item.row + '">' + esc(shortType(type)) + "</button>";
     }).join("") + "</div>";
@@ -1435,7 +1575,8 @@ function webappApplyPlanToModel(model, plan) {
       "Credit Card Payment": "Card payment",
       "Account Transfer": "Bank transfer",
       "CD Transfer": "CD",
-      Financing: "Financing"
+      Financing: "Financing",
+      Ignore: "Ignored"
     }[type] || type;
   }
 
@@ -1454,11 +1595,12 @@ function webappApplyPlanToModel(model, plan) {
       ["Essentials", "Essentials"],
       ["transfers", "Transfers"],
       ["Credit Card Payment", "Cards"],
+      ["Ignore", "Ignored"],
       ["all", "All"]
     ];
     var rows = filteredPurchases(home);
     var total = rows.reduce(function (sum, row) { return sum + row.amount; }, 0);
-    return '<h1>Purchases</h1><div class="field"><input id="search" placeholder="Search" value="' + esc(state.query) + '"></div>' +
+    return '<h1>Purchases</h1>' + historyNote(home) + '<div class="field"><input id="search" placeholder="Search" value="' + esc(state.query) + '"></div>' +
       '<div class="chips" style="margin-bottom:12px">' + chips.map(function (chip) {
         return '<button type="button" class="chip' + (state.filter === chip[0] ? " on" : "") + '" data-filter="' + esc(chip[0]) + '">' + esc(chip[1]) + "</button>";
       }).join("") + "</div>" +
@@ -1469,7 +1611,7 @@ function webappApplyPlanToModel(model, plan) {
   function purchaseRow(row) {
     return '<section class="card" style="padding:12px 14px"><div class="purchase"><div><div class="merchant">' + esc(row.merchant) + "</div>" +
       '<div class="meta">' + esc(pretty(row.date)) + " · " + esc(row.sheet) + (row.goal ? " · " + esc(row.goal) : "") + "</div></div>" +
-      '<div style="text-align:right"><div class="amt">' + money(row.amount) + '</div><div class="meta">' + esc(row.type) + "</div></div></div></section>";
+      '<div style="text-align:right"><div class="amt">' + money(row.amount) + '</div><div class="meta">' + esc(row.type === "Ignore" ? "Ignored" : row.type) + "</div></div></div></section>";
   }
 
   function filteredPurchases(home) {
@@ -1626,10 +1768,17 @@ function webappApplyPlanToModel(model, plan) {
       toAccount: selectedChip("toAccount")
     };
     lock(true);
-    api("webappSaveMove", body).then(function (res) {
-      state.home = res.home;
+    api("webappSaveMove", body).then(function (packet) {
       lock(false);
-      document.getElementById("move-amount").value = "";
+      var res = packet.result || {};
+      var amount = document.getElementById("move-amount");
+      if (amount) amount.value = "";
+      if (packet.stale) {
+        if (res.message) toast(res.message);
+        refresh(false);
+        return;
+      }
+      afterWrite(res.home);
       paintNav();
       toast(res.message);
     }).catch(fail);
@@ -1641,26 +1790,40 @@ function webappApplyPlanToModel(model, plan) {
       mode: mode,
       amount: document.getElementById("income-amount").value,
       date: document.getElementById("income-date").value
-    }).then(function (res) {
-      state.home = res.home;
+    }).then(function (packet) {
       lock(false);
+      var res = packet.result || {};
+      if (packet.stale) {
+        if (res.message) toast(res.message);
+        refresh(false);
+        return;
+      }
+      afterWrite(res.home);
       render();
       toast(res.message);
     }).catch(fail);
   }
 
   function assignPurchase(body) {
+    if (state.busy) return;
+    state.busy = true;
     var card = document.getElementById("sort-" + body.sheet + "-" + body.row);
     var previous = (state.home.sort || []).filter(function (item) {
       return item.sheet === body.sheet && item.row === body.row;
     })[0];
     if (card) card.remove();
-    api("webappAssign", body).then(function (res) {
-      state.home = res.home;
+    api("webappAssign", body).then(function (packet) {
+      state.busy = false;
+      if (packet.stale) return;
+      var res = packet.result;
+      afterWrite(res.home);
       paintNav();
-      state.undo = previous ? { sheet: previous.sheet, row: previous.row, type: "Uncategorized", goal: "" } : null;
-      toast(res.message, !!previous);
+      state.undo = previous && body.type !== "Uncategorized"
+        ? { sheet: previous.sheet, row: previous.row, type: "Uncategorized", goal: "" }
+        : null;
+      toast(res.message, !!state.undo);
     }).catch(function (err) {
+      state.busy = false;
       state.error = err.message;
       refresh(false);
     });
@@ -1674,9 +1837,12 @@ function webappApplyPlanToModel(model, plan) {
     input.value = state.predict.hourlyRate;
     if (state.home) state.home.settings = clean;
     paintNet();
-    api("webappSaveSettings", clean).then(function (res) {
-      if (state.home) state.home.settings = res.settings;
-    }).catch(function () {});
+    api("webappSaveSettings", clean).then(function (packet) {
+      if (packet.stale) return;
+      if (state.home) state.home.settings = packet.result.settings;
+    }).catch(function (err) {
+      toast(err.message || "Could not save the hourly rate");
+    });
   }
 
   function setMode(mode) {

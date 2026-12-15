@@ -24,12 +24,18 @@ var WEBAPP_COL_FOR = 14;
 var WEBAPP_INCOME_ROW = 21;
 var WEBAPP_INCOME_COL = 3;
 
+// Ignore is left out of every total, including checking reconciliation.
+// A duplicate or a non-event should not reduce expected checking (B67),
+// should not come back in as a Discover charge (B69), and should not
+// land in Saved + transfers (B68). Category SUMIFs only match their own
+// name, so Ignore never joins Living Life, Stuff I Want, Essentials, or a goal.
 var WEBAPP_SPEND_EXCLUDED = {
   "CD Transfer": true,
   "Savings Transfer": true,
   "Credit Card Payment": true,
   "Financing": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 var WEBAPP_OTHER_FLOW_EXCLUDED = {
@@ -39,14 +45,16 @@ var WEBAPP_OTHER_FLOW_EXCLUDED = {
   "Savings Transfer": true,
   "CD Transfer": true,
   "Credit Card Payment": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 var WEBAPP_DISCOVER_EXCLUDED = {
   "Savings Transfer": true,
   "CD Transfer": true,
   "Credit Card Payment": true,
-  "Account Transfer": true
+  "Account Transfer": true,
+  "Ignore": true
 };
 
 // Stub-verified paycheck constants. Phone, LTO, and GTL are not editable.
@@ -531,8 +539,10 @@ function webappAllSavingsTransfers(model) {
 
 function webappGoalRollup(model) {
   var items = (model.goals || []).map(function (goal) {
-    var saved = goal.saved == null ? webappSavedForGoal(model, goal.name) : webappRound2(goal.saved);
     var target = webappNum(goal.target);
+    var saved = goal.saved == null ? webappSavedForGoal(model, goal.name) : webappRound2(goal.saved);
+    // The Savings Goals tab caps Saved at the target. Match that when we add it up ourselves.
+    if (goal.saved == null && target > 0) saved = webappRound2(Math.min(target, saved));
     var remaining = target == null ? null : webappRound2(Math.max(0, target - saved));
     var pct = target ? saved / target : null;
     return {
@@ -567,7 +577,19 @@ function webappTrend(model, currentName) {
   var i;
   for (i = start; i <= index; i++) {
     var week = model.weeks[i];
-    if (!model.tabs[week.name]) continue;
+    if (!model.tabs[week.name]) {
+      var spentOnly = model.spentBySheet && model.spentBySheet[week.name];
+      if (spentOnly == null) continue;
+      points.push({
+        name: week.name,
+        label: webappShortLabel(week.name),
+        spent: spentOnly,
+        livingLife: 0,
+        stuff: 0,
+        essentials: 0
+      });
+      continue;
+    }
     var logs = webappTabLogs(model, week.name);
     var buckets = webappSpendBuckets(logs);
     points.push({
@@ -712,7 +734,10 @@ function webappBuildHome(model, todayIso) {
     sort: webappUncategorized(model),
     purchases: webappPurchases(model),
     weeks: (model.weeks || []).map(function (w) {
-      return { name: w.name, start: w.start, end: w.end, hasTab: !!(model.tabs && model.tabs[w.name]) };
+      var hasTab = model.sheetNames
+        ? !!model.sheetNames[w.name]
+        : !!(model.tabs && model.tabs[w.name]);
+      return { name: w.name, start: w.start, end: w.end, hasTab: hasTab };
     })
   };
 }
@@ -938,6 +963,7 @@ function webappPlanAssign(model, request) {
     "Account Transfer": true,
     Financing: true,
     "Credit Card Payment": true,
+    Ignore: true,
     Uncategorized: true
   };
   if (!allowed[type]) throw new Error("Pick a type.");

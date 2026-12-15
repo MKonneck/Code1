@@ -119,7 +119,7 @@ test("plans never touch B11:B13 and never delete rows", () => {
 
 test("sheet fixture: week lookup, C21, subscriptions, and spend rules", { skip: !fixture }, () => {
   const ctx = fresh();
-  const home = ctx.webappGetHome();
+  const home = ctx.webappGetHome({ full: true });
   assert.equal(home.current.name, "Nov 27 - 2");
   assert.equal(home.current.start, "2026-12-07");
   assert.equal(home.current.end, "2026-12-13");
@@ -275,6 +275,40 @@ test("sheet fixture: writes land in the log and C21, and B11 stays a formula", {
   const home = ctx.webappGetHome();
   assert.equal(home.sort.some((row) => row.sheet === "Nov 27 - 2" && row.row === target.row), false);
   assert.equal(home.period.paycheck, 1940);
+
+  const laterModel = ctx.webappReadModel_(ctx.__ss);
+  const ignoreTarget = ctx.webappLogsFromTab(laterModel.tabs["Nov 27 - 2"], "Nov 27 - 2")
+    .find((row) => !row.type || row.type === "Uncategorized");
+  assert.ok(ignoreTarget);
+  const ignored = ctx.webappAssign({ sheet: "Nov 27 - 2", row: ignoreTarget.row, type: "Ignore" });
+  assert.equal(ignored.message, "Saved as Ignore");
+  assert.equal(ignored.home.sort.some((row) => row.row === ignoreTarget.row && row.sheet === "Nov 27 - 2"), false);
+  const shown = ignored.home.purchases.find((row) => row.sheet === "Nov 27 - 2" && row.row === ignoreTarget.row);
+  assert.equal(shown.type, "Ignore");
+  assert.equal(ctx.webappIsSpend(shown), false);
+  const freshHome = ctx.webappGetHome();
+  assert.equal(freshHome.sort.some((row) => row.sheet === "Nov 27 - 2" && row.row === ignoreTarget.row), false);
+  assert.equal(freshHome.purchases.some((row) => row.type === "Ignore" && row.row === ignoreTarget.row), true);
+});
+
+test("dashboard load reads the current pair and leaves history for later", { skip: !fixture }, () => {
+  const ctx = fresh();
+  const home = ctx.webappGetHome();
+  assert.equal(home.partial, true);
+  assert.equal(home.historyPending, true);
+  assert.equal(home.current.name, "Nov 27 - 2");
+  assert.equal(home.period.paycheck, 2042.51);
+  assert.ok(home.loadedSheets.indexOf("Nov 27 - 1") >= 0);
+  assert.ok(home.loadedSheets.indexOf("Nov 27 - 2") >= 0);
+  assert.equal(home.loadedSheets.indexOf("2 - July"), -1);
+  assert.equal(home.purchases.some((row) => row.sheet === "2 - July"), false);
+  assert.ok(home.weeks.some((week) => week.name === "Aug 7 - 1" && week.hasTab));
+  assert.ok(home.sort.some((row) => row.sheet === "Nov 27 - 2"));
+  assert.ok(home.trend.length >= 2);
+  const history = ctx.webappGetHistory();
+  assert.ok(history.purchases.some((row) => row.sheet === "2 - July"));
+  assert.equal(history.purchases.some((row) => row.type === "Uncategorized"), false);
+  assert.ok(history.sort.length >= home.sort.length);
 });
 
 test("sheet fixture: money flow uses the same weeks as the tab formulas", { skip: !fixture }, () => {
@@ -289,6 +323,66 @@ test("sheet fixture: money flow uses the same weeks as the tab formulas", { skip
   const living = ctx.webappRound2(ctx.webappSumType(here, "Living Life") + ctx.webappSumType(prev, "Living Life"));
   assert.equal(flow.livingLife, living);
   assert.equal(typeof flow.actual, "number");
+});
+
+test("Ignore is left out of spending, other money, and Discover", () => {
+  const ctx = loadContext({ sheets: {} });
+  const ignored = { amount: 12, type: "Ignore", from: "Discover" };
+  assert.equal(ctx.webappIsSpend(ignored), false);
+  assert.equal(ctx.webappOtherPositive([ignored]), 0);
+  assert.equal(ctx.webappDiscoverNotYetChecking([ignored]), 0);
+  assert.equal(ctx.webappSpendTotal([ignored, { amount: 4, type: "Living Life", from: "Bank" }]), 4);
+  const discover = { amount: 9, type: "Living Life", from: "Discover" };
+  assert.equal(ctx.webappDiscoverNotYetChecking([discover, ignored]), 9);
+});
+
+test("formula migration excludes Ignore and can run twice", () => {
+  const vm = require("vm");
+  const mig = {};
+  vm.createContext(mig);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "bound-script/Migrations.gs"), "utf8"), mig);
+  const b15 = '=SUMIFS(J4:J212,J4:J212,">0",K4:K212,"<>CD Transfer",K4:K212,"<>Savings Transfer",K4:K212,"<>Credit Card Payment",K4:K212,"<>Financing",K4:K212,"<>Account Transfer")';
+  const patched = mig.budgetPatchFormula_(b15);
+  assert.match(patched, /K4:K212,"<>Account Transfer",K4:K212,"<>Ignore"/);
+  assert.equal(mig.budgetPatchFormula_(patched), patched);
+  const july = '=SUMIF(J4:J50, ">0", J4:J50)';
+  const julyNext = mig.budgetPatchFormula_(july);
+  assert.match(julyNext, /^=SUMIFS\(J4:J50/);
+  assert.match(julyNext, /"<>Ignore"/);
+  assert.equal(mig.budgetPatchFormula_(julyNext), julyNext);
+  const b67 = '=SUMIFS($J$4:$J$212,$J$4:$J$212,">0",$K$4:$K$212,"<>Essentials",$K$4:$K$212,"<>Account Transfer")+IFERROR(SUMIFS(INDIRECT("\'"&$B$60&"\'!J4:J212"),INDIRECT("\'"&$B$60&"\'!J4:J212"),">0",INDIRECT("\'"&$B$60&"\'!K4:K212"),"<>Account Transfer"),0)';
+  const flow = mig.budgetPatchFormula_(b67);
+  assert.equal(flow.split('"<>Ignore"').length - 1, 2);
+  assert.ok(flow.includes('INDIRECT("\'"&$B$60&"\'!K4:K212"),"<>Account Transfer",INDIRECT("\'"&$B$60&"\'!K4:K212"),"<>Ignore"'));
+  const envelope = '= B27 - SUMIF($K$4:$K$212,"Living Life",$J$4:$J$212)';
+  assert.equal(mig.budgetPatchFormula_(envelope), envelope);
+  const saved = '=SUMIF($K$4:$K$212,"Account Transfer",$J$4:$J$212)';
+  assert.equal(mig.budgetPatchFormula_(saved), saved);
+  const summary = '=SUMIFS(INDIRECT("\'"&s&"\'!$J$4:$J$200"),INDIRECT("\'"&s&"\'!$J$4:$J$200"),">0",INDIRECT("\'"&s&"\'!$K$4:$K$200"),"<>Account Transfer",INDIRECT("\'"&s&"\'!$K$4:$K$200"),"<>Ignore")';
+  const extended = mig.budgetPatchFormula_(summary);
+  assert.ok(extended.includes("$J$4:$J$212"));
+  assert.ok(extended.includes("$K$4:$K$212"));
+  assert.equal(extended.includes("200"), false);
+  assert.equal(mig.budgetPatchFormula_(extended), extended);
+  const relative = '=SUMIF(INDIRECT("\'"&A15&"\'!K4:K200"),"Living Life",INDIRECT("\'"&A15&"\'!J4:J200"))';
+  const relativeNext = mig.budgetPatchFormula_(relative);
+  assert.ok(relativeNext.includes("K4:K212"));
+  assert.ok(relativeNext.includes("J4:J212"));
+  assert.equal(relativeNext.includes("200"), false);
+  const weeks = '=FILTER(Weeks!$C$2:$C$200,Weeks!$A$2:$A$200<=TODAY())';
+  assert.equal(mig.budgetPatchFormula_(weeks), weeks);
+});
+
+test("type list keeps Account Transfer, Financing, and Ignore", () => {
+  const config = fs.readFileSync(path.join(ROOT, "bound-script/config.gs"), "utf8");
+  const list = config.slice(config.indexOf("LOG_TYPE_CHOICES"), config.indexOf("LOG_ORIGIN_CHOICES"));
+  assert.match(config, /CAT_ACCOUNT_TRANSFER = "Account Transfer"/);
+  assert.match(config, /CAT_FINANCING = "Financing"/);
+  assert.match(config, /CAT_IGNORE = "Ignore"/);
+  assert.match(list, /CAT_ACCOUNT_TRANSFER/);
+  assert.match(list, /CAT_FINANCING/);
+  assert.match(list, /CAT_IGNORE/);
+  assert.match(list, /"Uncategorized"/);
 });
 
 test("settings round-trip and a full log refuses another row", { skip: !fixture }, () => {
