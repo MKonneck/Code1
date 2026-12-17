@@ -403,3 +403,103 @@ test("settings round-trip and a full log refuses another row", { skip: !fixture 
     amount: 10
   }), /full/);
 });
+
+test("month spent counts weeks that start this month and leaves Ignore out", () => {
+  const ctx = loadContext({ sheets: {} });
+  const model = {
+    weeks: [
+      { name: "Nov 13 - 2", start: "2026-11-23", end: "2026-11-29" },
+      { name: "Nov 27 - 1", start: "2026-11-30", end: "2026-12-06" },
+      { name: "Nov 27 - 2", start: "2026-12-07", end: "2026-12-13" },
+      { name: "Dec 11 - 1", start: "2026-12-14", end: "2026-12-20" }
+    ],
+    tabs: {
+      "Dec 11 - 1": {
+        cells: {
+          H4: "2026-12-15", I4: "Coffee", J4: 5, K4: "Stuff I Want",
+          H5: "2026-12-15", I5: "Dup", J5: 8, K5: "Ignore",
+          H6: "2026-12-16", I6: "Mystery", J6: 3, K6: ""
+        }
+      }
+    },
+    spentBySheet: {
+      "Nov 13 - 2": 10,
+      "Nov 27 - 1": 70,
+      "Nov 27 - 2": 40
+    },
+    goals: []
+  };
+  const snap = ctx.webappMonthSnapshot(model, "2026-12-16", "Dec 11 - 1");
+  assert.equal(snap.key, "2026-12");
+  assert.equal(snap.label, "December");
+  assert.equal(snap.weeks, 2);
+  assert.equal(snap.spent, 48);
+  const november = ctx.webappMonthSnapshot(model, "2026-11-28", "Nov 13 - 2");
+  assert.equal(november.label, "November");
+  assert.equal(november.spent, 10);
+  assert.equal(november.weeks, 1);
+});
+
+test("dashboard glance uses the current pair and recent week totals", () => {
+  const ctx = loadContext({
+    sheets: {
+      Weeks: {
+        A2: "2026-11-23", B2: "2026-11-29", C2: "Nov 13 - 2",
+        A3: "2026-11-30", B3: "2026-12-06", C3: "Nov 27 - 1",
+        A4: "2026-12-07", B4: "2026-12-13", C4: "Nov 27 - 2",
+        A5: "2026-12-14", B5: "2026-12-20", C5: "Dec 11 - 1"
+      },
+      "Nov 13 - 2": { B15: 10 },
+      "Nov 27 - 1": { B15: 70 },
+      "Nov 27 - 2": { B15: 40 },
+      "Dec 11 - 1": {
+        B4: 1200,
+        C21: 2000,
+        H4: "2026-12-15", I4: "Coffee", J4: 5, K4: "Stuff I Want",
+        H5: "2026-12-15", I5: "Dup", J5: 8, K5: "Ignore",
+        H6: "2026-12-16", I6: "Mystery", J6: 3
+      },
+      "2 - July": {
+        H4: "2026-07-02", I4: "Old", J4: 4, K4: "Living Life"
+      },
+      "Savings Goals": {
+        B4: 90, D4: 90, F4: 0,
+        A9: "Gun", D9: 100, F9: 40,
+        A10: "Kitchen", D10: 50, F10: 50
+      }
+    }
+  });
+  ctx.WEBAPP_TODAY_OVERRIDE = "2026-12-16";
+  const home = ctx.webappGetHome();
+  assert.equal(home.partial, true);
+  assert.equal(home.current.name, "Dec 11 - 1");
+  assert.ok(home.loadedSheets.indexOf("Dec 11 - 1") >= 0);
+  assert.equal(home.loadedSheets.indexOf("Nov 27 - 2"), -1);
+  assert.equal(home.loadedSheets.indexOf("2 - July"), -1);
+  assert.equal(home.purchases.some((row) => row.sheet === "2 - July"), false);
+  assert.equal(home.month.spent, 48);
+  assert.equal(home.month.weeks, 2);
+  assert.equal(home.month.label, "December");
+  assert.equal(home.trend[0].start, "2026-11-23");
+  const glance = ctx.webappGlance(home);
+  assert.equal(glance.checking, 1200);
+  assert.equal(glance.weekSpent, 8);
+  assert.equal(glance.monthSpent, 48);
+  assert.equal(glance.paycheck, 2000);
+  assert.equal(glance.toSort, 1);
+  assert.equal(glance.saved, 90);
+  assert.equal(glance.goalsTracked, 2);
+  assert.equal(glance.goalsDone, 1);
+  assert.equal(glance.goalsRatio, 0.6);
+  assert.equal(glance.historyPending, true);
+});
+
+test("the page has a phone and laptop view switch", () => {
+  const html = fs.readFileSync(path.join(ROOT, "WebAppClient.html"), "utf8");
+  const css = fs.readFileSync(path.join(ROOT, "WebAppStyles.html"), "utf8");
+  assert.match(html, /data-layout-choice="phone"/);
+  assert.match(html, /data-layout-choice="laptop"/);
+  assert.match(html, /budget-view/);
+  assert.match(css, /data-layout="laptop"/);
+  assert.match(css, /data-layout="phone"/);
+});
