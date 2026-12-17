@@ -67,7 +67,7 @@ function webappWithLock_(fn) {
   }
 }
 
-var WEBAPP_CACHE_DASH = "webapp-dash-v3";
+var WEBAPP_CACHE_DASH = "webapp-dash-v4";
 var WEBAPP_CACHE_HIST = "webapp-hist-v3";
 var WEBAPP_CACHE_SECONDS = 21600;
 var WEBAPP_CACHE_GEN_KEY = "WEBAPP_CACHE_GEN";
@@ -91,6 +91,7 @@ function webappCacheBump_() {
     if (typeof CacheService !== "undefined") {
       var cache = CacheService.getScriptCache();
       cache.remove(WEBAPP_CACHE_DASH);
+      cache.remove("webapp-dash-v3");
       cache.remove(WEBAPP_CACHE_HIST);
       cache.remove("webapp-model-v1");
     }

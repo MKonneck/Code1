@@ -583,6 +583,8 @@ function webappTrend(model, currentName) {
       points.push({
         name: week.name,
         label: webappShortLabel(week.name),
+        start: week.start || "",
+        end: week.end || "",
         spent: spentOnly,
         livingLife: 0,
         stuff: 0,
@@ -595,6 +597,8 @@ function webappTrend(model, currentName) {
     points.push({
       name: week.name,
       label: webappShortLabel(week.name),
+      start: week.start || "",
+      end: week.end || "",
       spent: webappSpendTotal(logs),
       livingLife: buckets["Living Life"],
       stuff: buckets["Stuff I Want"],
@@ -602,6 +606,86 @@ function webappTrend(model, currentName) {
     });
   }
   return points;
+}
+
+function webappMonthKey_(iso) {
+  var text = String(iso || "").slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text.slice(0, 7) : "";
+}
+
+function webappMonthName_(key) {
+  var names = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  var n = Number(String(key || "").slice(5, 7));
+  return names[n - 1] || "";
+}
+
+/**
+ * Spent this calendar month, using the same week-start rule as the Summary tab.
+ * Only the recent weeks already gathered for the trend are included, so the
+ * first paint does not open older tabs.
+ */
+function webappMonthSnapshot(model, todayIso, currentName) {
+  var key = webappMonthKey_(todayIso);
+  var points = currentName ? webappTrend(model, currentName) : [];
+  var spent = 0;
+  var weeks = 0;
+  points.forEach(function (point) {
+    var week = webappWeekByName(model, point.name);
+    var start = week ? week.start : point.start;
+    if (webappMonthKey_(start) !== key) return;
+    if (point.spent == null || !isFinite(Number(point.spent))) return;
+    spent += Number(point.spent);
+    weeks++;
+  });
+  return {
+    key: key,
+    label: webappMonthName_(key),
+    spent: weeks ? webappRound2(spent) : 0,
+    weeks: weeks
+  };
+}
+
+/** Plain numbers for the dashboard cards. Reads the home payload only. */
+function webappGlance(home) {
+  var src = home || {};
+  var goals = src.goals || {};
+  var items = goals.items || [];
+  var targetSum = 0;
+  var savedOnTargets = 0;
+  var tracked = 0;
+  var done = 0;
+  items.forEach(function (item) {
+    var target = webappNum(item.target);
+    if (!(target > 0)) return;
+    tracked++;
+    targetSum += target;
+    var saved = webappNum(item.saved) || 0;
+    if (saved < 0) saved = 0;
+    if (saved > target) saved = target;
+    savedOnTargets += saved;
+    var ratio = item.pct == null ? saved / target : Number(item.pct);
+    if (isFinite(ratio) && ratio >= 1) done++;
+  });
+  var flow = src.flow || {};
+  var balances = src.balances || {};
+  var month = src.month || {};
+  var checking = flow.actual != null ? flow.actual : balances.checking;
+  var weekSpent = src.envelopes ? src.envelopes.spent : null;
+  return {
+    checking: checking == null ? null : webappRound2(checking),
+    saved: goals.total == null ? null : webappRound2(goals.total),
+    unassigned: goals.unassigned == null ? null : webappRound2(goals.unassigned),
+    goalsTracked: tracked,
+    goalsDone: done,
+    goalsRatio: targetSum > 0 ? webappRound2((savedOnTargets / targetSum) * 100) / 100 : null,
+    weekSpent: weekSpent == null ? null : webappRound2(weekSpent),
+    monthSpent: month.spent == null ? null : webappRound2(month.spent),
+    monthLabel: month.label || "",
+    monthWeeks: month.weeks || 0,
+    paycheck: src.period ? src.period.paycheck : null,
+    toSort: (src.sort || []).length,
+    historyPending: !!src.historyPending
+  };
 }
 
 function webappNoteForClient(notes) {
@@ -714,6 +798,7 @@ function webappBuildHome(model, todayIso) {
       paycheckHalf: paycheck == null ? null : webappRound2(paycheck / 2)
     },
     trend: webappTrend(model, week.name),
+    month: webappMonthSnapshot(model, today, week.name),
     goals: goals,
     goalNames: webappGoalNames(model),
     balances: {
